@@ -9,6 +9,7 @@ use crate::console::Logger;
 use crate::graphics::text::console::{BLACK, GREEN, RED, WHITE, YELLOW};
 use crate::memory::fdt::{FdtError, MemoryDiscovery};
 use crate::memory::layout;
+use crate::arch::aarch64::{cpu, percpu, exception};
 
 const TEST_DELAY_MS: u64 = 100;
 const DELAY_TOLERANCE_PERCENT: u128 = 5;
@@ -18,6 +19,9 @@ struct TestResults {
     failed: u32,
     errors: u32,
     layout_passed: bool,
+    exception_vectors_passed: bool,
+    buddy_allocator_passed: bool,
+    mmu_preparation_passed: bool,
 }
 
 struct MemorySummary {
@@ -28,7 +32,7 @@ struct MemorySummary {
 
 impl TestResults {
     const fn new() -> Self {
-        Self { passed: 0, failed: 0, errors: 0, layout_passed: false }
+        Self { passed: 0, failed: 0, errors: 0, layout_passed: false, exception_vectors_passed: false, buddy_allocator_passed: false, mmu_preparation_passed: false }
     }
 
     fn pass(&mut self, console: &mut Logger<'_, '_>, name: &str) {
@@ -126,7 +130,7 @@ fn test_kernel_layout(console: &mut Logger<'_, '_>, results: &mut TestResults) {
     }
 }
 
-fn test_memory_discovery(console: &mut Logger<'_, '_>, results: &mut TestResults, discovery: Result<MemoryDiscovery, FdtError>) -> Option<MemorySummary> {
+fn test_memory_discovery(console: &mut Logger<'_, '_>, results: &mut TestResults, discovery: Result<MemoryDiscovery, FdtError>) -> Option<(MemoryDiscovery, MemorySummary)> {
     let discovery = match discovery {
         Ok(discovery) => discovery,
         Err(error) => {
@@ -156,11 +160,147 @@ fn test_memory_discovery(console: &mut Logger<'_, '_>, results: &mut TestResults
         let _ = writeln!(console, "[RES {}] {:?}: {:#010x} + {:#x}", index, reservation.reason, reservation.base, reservation.size);
     }
 
-    Some(MemorySummary {
+    let summary = MemorySummary {
         total_ram: discovery.total_ram,
         regions: discovery.memory.len(),
         reservations: discovery.reservations.len(),
-    })
+    };
+
+    Some((discovery, summary))
+}
+
+fn test_cpu_topology(console: &mut Logger<'_, '_>, results: &mut TestResults) {
+    console.set_colors(YELLOW, BLACK);
+    let _ = writeln!(console, "[CPU] Entering topology test");
+
+    cpu::reset_topology();
+    let _ = writeln!(console, "[CPU] Topology reset");
+
+    let mpidr = cpu::read_mpidr();
+    let _ = writeln!(console, "[CPU] MPIDR read: {:#018x}", mpidr);
+
+    let hardware_id = cpu::affinity_id(mpidr);
+    let _ = writeln!(console, "[CPU] Hardware ID: {:#018x}", hardware_id);
+
+    if !cpu::register_cpu(mpidr, true) {
+        results.fail(console, "CPU topology registration");
+        return;
+    }
+    let _ = writeln!(console, "[CPU] CPU registered");
+
+    let logical_id = match cpu::finalize_topology(mpidr) {
+        Some(id) => id,
+        None => {
+            results.fail(console, "CPU topology initialization");
+            return;
+        }
+    };
+    let _ = writeln!(console, "[CPU] Topology finalized");
+
+    let current_id = cpu::current_cpu_id();
+    let _ = writeln!(console, "[CPU] Current CPU lookup complete");
+
+    if current_id == Some(logical_id) && cpu::cpu_count() == 1 && cpu::online_count() == 1 {
+        results.pass(console, "AArch64 CPU topology initialization");
+        console.set_colors(WHITE, BLACK);
+        let _ = writeln!(console, "[INFO] Logical CPU: {}", logical_id);
+        let _ = writeln!(console, "[INFO] Present CPUs: {}", cpu::cpu_count());
+        let _ = writeln!(console, "[INFO] Online CPUs: {}", cpu::online_count());
+    } else {
+        results.fail(console, "AArch64 CPU topology initialization");
+    }
+}
+
+fn test_percpu_initialization(console: &mut Logger<'_, '_>, results: &mut TestResults) {
+    let logical_id = match cpu::current_cpu_id() {
+        Some(id) => id,
+        None => {
+            results.fail(console, "Per-CPU initialization: CPU identification");
+            return;
+        }
+    };
+
+    let hardware_id = cpu::affinity_id(cpu::read_mpidr());
+
+    if !percpu::initialize(logical_id, hardware_id) {
+        results.fail(console, "Per-CPU initialization");
+        return;
+    }
+
+    let current_logical_id = percpu::current_logical_id();
+    let current_hardware_id = percpu::current_hardware_id();
+
+    if current_logical_id == Some(logical_id) && current_hardware_id == Some(hardware_id) {
+        results.pass(console, "Per-CPU initialization and TPIDR_EL1");
+        console.set_colors(WHITE, BLACK);
+        let _ = writeln!(console, "[INFO] Per-CPU logical ID: {}", logical_id);
+        let _ = writeln!(console, "[INFO] Per-CPU hardware ID: {:#018x}", hardware_id);
+    } else {
+        results.fail(console, "Per-CPU initialization and TPIDR_EL1");
+    }
+}
+
+fn print_cpu_summary(console: &mut Logger<'_, '_>) {
+    console.set_colors(WHITE, BLACK);
+    let _ = writeln!(console, "CPU                Broadcom BCM2711 | 4-core Cortex-A72 | AArch64 ({} online)", cpu::online_count());
+}
+
+fn test_exception_vectors(console: &mut Logger<'_, '_>, results: &mut TestResults) {
+    if exception::initialize() {
+        results.pass(console, "AArch64 exception vector installation");
+        console.set_colors(WHITE, BLACK);
+        results.exception_vectors_passed = true;
+        let _ = writeln!(console, "[INFO] VBAR_EL1: installed and verified");
+    } else {
+        results.fail(console, "AArch64 exception vector installation");
+    }
+}
+
+fn initialize_buddy_allocator(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery: &MemoryDiscovery) -> bool {
+    match unsafe { crate::memory::buddy::initialize(discovery) } {
+        Ok(()) => {
+            let free_pages = unsafe { crate::memory::buddy::free_pages() };
+            let free_memory = free_pages * crate::memory::buddy::PAGE_SIZE;
+
+            let integrity_passed = unsafe { crate::memory::buddy::validate() };
+            let self_test_passed = integrity_passed && unsafe { crate::memory::buddy::run_self_test() };
+
+            if !self_test_passed {
+                results.fail(logger, "Buddy allocator integrity and self-test");
+                return false;
+            }
+
+            results.buddy_allocator_passed = true;
+            results.pass(logger, "Buddy allocator initialization and self-test");
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] Free pages: {}", free_pages);
+            let _ = writeln!(logger, "[INFO] Free memory: {} MiB", free_memory / (1024 * 1024));
+            true
+        }
+        Err(error) => {
+            let _ = writeln!(logger, "[ERROR] Buddy allocator initialization: {:?}", error);
+            results.error(logger, "Buddy allocator initialization");
+            false
+        }
+    }
+}
+
+fn prepare_mmu(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery: &MemoryDiscovery) -> bool {
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "\n[MMU] Beginning translation-table preparation");
+
+    if crate::memory::mmu::prepare(discovery) {
+        results.mmu_preparation_passed = true;
+        results.pass(logger, "MMU translation-table preparation and register configuration");
+        logger.set_colors(WHITE, BLACK);
+        let _ = writeln!(logger, "[INFO] Translation tables validated");
+        let _ = writeln!(logger, "[INFO] MAIR_EL1, TCR_EL1 and TTBR0_EL1 configured");
+        let _ = writeln!(logger, "[INFO] SCTLR_EL1.M remains disabled");
+        true
+    } else {
+        results.fail(logger, "MMU translation-table preparation and register configuration");
+        false
+    }
 }
 
 fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
@@ -174,12 +314,17 @@ fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Op
     let _ = writeln!(console, "Generic Timer      [{}]", if results.failed == 0 && results.errors == 0 { " PASS " } else { "CHECK " });
     let _ = writeln!(console, "FDT Discovery      [{}]", if memory.is_some() { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "Physical Memory    [{}]", if memory.is_some() { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "Buddy Allocator    [{}]", if results.buddy_allocator_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "Kernel Layout      [{}]", if results.layout_passed { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "Exception Vectors  [{}]", if results.exception_vectors_passed { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "MMU Preparation    [{}]", if results.mmu_preparation_passed { " PASS " } else { "FAILED" });
 
     let _ = writeln!(console, "----------------------------------------");
     let _ = writeln!(console, "Tests Passed       {}", results.passed);
     let _ = writeln!(console, "Tests Failed       {}", results.failed);
     let _ = writeln!(console, "Tests Errored      {}", results.errors);
+
+    print_cpu_summary(console);
 
     if let Some(memory) = memory {
         let _ = writeln!(console, "RAM                {} MiB", memory.total_ram / (1024 * 1024));
@@ -214,9 +359,34 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     let frequency = test_counter_frequency(logger, &mut results);
     test_counter_monotonicity(logger, &mut results);
     test_delay_accuracy(logger, &mut results, frequency);
+    test_cpu_topology(logger, &mut results);
+    test_percpu_initialization(logger, &mut results);
     test_kernel_layout(logger, &mut results);
 
-    let memory = test_memory_discovery(logger, &mut results, memory_discovery);
+    let memory_result = test_memory_discovery(logger, &mut results, memory_discovery);
+
+    let (discovery, memory) = match memory_result {
+        Some((discovery, summary)) => (Some(discovery), Some(summary)),
+        None => (None, None),
+    };
+
+    test_exception_vectors(logger, &mut results);
+
+    let buddy_passed = match discovery.as_ref() {
+        Some(discovery) => initialize_buddy_allocator(logger, &mut results, discovery),
+        None => {
+            logger.error("[ERROR] Buddy allocator skipped: memory discovery unavailable");
+            false
+        }
+    };
+
+    let mmu_passed = match (discovery.as_ref(), buddy_passed) {
+        (Some(discovery), true) => prepare_mmu(logger, &mut results, discovery),
+        _ => {
+            logger.error("[ERROR] MMU preparation skipped: buddy allocator unavailable");
+            false
+        }
+    };
 
     logger.set_colors(WHITE, BLACK);
     let _ = writeln!(logger, "--------------------------------");
@@ -224,7 +394,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     let _ = writeln!(logger, "[INFO] Failed: {}", results.failed);
     let _ = writeln!(logger, "[INFO] Errors: {}", results.errors);
 
-    let successful = results.successful();
+    let successful = results.successful() && mmu_passed;
     print_summary(logger, &results, memory.as_ref());
 
     successful

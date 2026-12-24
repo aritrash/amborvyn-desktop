@@ -47,6 +47,7 @@ pub struct MemoryDiscovery {
     pub reservations: ReservationMap,
     pub total_ram: u64,
     pub fdt_size: usize,
+    pub fdt_address: u64,
 }
 
 pub fn discover(fdt_address: usize, framebuffer: &FramebufferInfo) -> Result<MemoryDiscovery, FdtError> {
@@ -166,6 +167,7 @@ pub fn discover(fdt_address: usize, framebuffer: &FramebufferInfo) -> Result<Mem
         memory,
         reservations,
         total_ram,
-        fdt_size: tree.total_size(),
+        fdt_address: fdt_address as u64,
+        fdt_size: total_size,
     })
 }

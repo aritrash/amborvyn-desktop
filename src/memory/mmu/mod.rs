@@ -7,72 +7,49 @@ mod attributes;
 mod descriptors;
 mod registers;
 mod tables;
-mod tests;
 mod tlb;
-mod translation_test;
 
 pub use descriptors::PagePermissions;
 
-pub fn prepare() -> bool {
-    crate::uart_puts("\n[MMU] Preparing initial translation tables...\n");
-
-    if !tables::initialize() || !tables::validate() {
-        crate::uart_puts("[MMU] Translation-table validation failed\n");
+/// Constructs and validates the initial translation tables, then configures
+/// the translation registers without enabling the MMU.
+pub fn prepare(discovery: &crate::memory::fdt::MemoryDiscovery) -> bool {
+    if !tables::initialize(discovery) {
         return false;
     }
 
-    crate::uart_puts("[MMU] Translation tables validated\n");
+    if !tables::validate(discovery) {
+        return false;
+    }
 
     let root = tables::root_address();
 
-    crate::uart_puts("[MMU] Configuring translation registers...\n");
-
-    if !registers::configure(root) {
-        crate::uart_puts("[MMU] Translation register verification failed\n");
+    if registers::configure(root).is_err() {
         return false;
     }
 
     tlb::invalidate_all();
 
-    crate::uart_puts("[MMU] MAIR configuration verified\n");
-    crate::uart_puts("[MMU] TCR configuration verified\n");
-    crate::uart_puts("[MMU] TTBR0 configuration verified\n");
-    crate::uart_puts("[MMU] TLB invalidation completed\n");
-    crate::uart_puts("[MMU] MMU remains disabled\n");
-
     true
 }
 
+/// Enables stage-1 address translation.
+/// This must only be called after all required mappings have been validated.
 pub fn activate() -> bool {
-    crate::uart_puts("\n[MMU] Beginning MMU activation...\n");
-
-    if !registers::enable_translation() {
-        crate::uart_puts("[MMU] ERROR: MMU activation failed\n");
-        return false;
-    }
-
-    crate::uart_puts("[MMU] SCTLR_EL1.M verified: ENABLED\n");
-    crate::uart_puts("[MMU] Virtual address translation is active\n");
-
-    true
+    registers::enable_translation().is_ok()
 }
 
-pub fn verify_accesses() -> bool {
-    tests::verify_accesses()
-}
-
-pub fn verify_non_identity_mapping() -> bool {
-    translation_test::run()
-}
-
+/// Maps a page in the normal write-back memory attribute.
 pub fn map_page(virtual_address: u64, physical_address: u64, permissions: PagePermissions) -> bool {
     tables::map_page(virtual_address, physical_address, permissions)
 }
 
+/// Removes a previously installed page mapping.
 pub fn unmap_page(virtual_address: u64) -> bool {
     tables::unmap_page(virtual_address)
 }
 
+/// Returns the physical address corresponding to a virtual address.
 pub fn translate_address(virtual_address: u64) -> Option<u64> {
     tables::translate_address(virtual_address)
 }

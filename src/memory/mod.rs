@@ -7,3 +7,5 @@ pub mod map;
 pub mod reservations;
 pub mod fdt;
 pub mod layout;
+pub mod buddy;
+pub mod mmu;

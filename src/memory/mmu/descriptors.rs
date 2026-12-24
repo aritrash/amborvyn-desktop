@@ -3,11 +3,11 @@
  * Purpose: Defines AArch64 stage-1 translation-table descriptor encodings and page permissions.
  */
 
-use super::attributes::{ATTR_DEVICE, ATTR_NORMAL};
+use super::attributes::{ATTR_DEVICE_NGNRNE, ATTR_NORMAL_WB};
 
-const VALID: u64 = 1 << 0;
-const TABLE: u64 = 1 << 1;
-const BLOCK: u64 = 0b01;
+const VALID: u64 = 1;
+const TABLE: u64 = 2;
+const BLOCK: u64 = 1;
 
 const ATTR_INDEX_SHIFT: u64 = 2;
 const AP_SHIFT: u64 = 6;
@@ -38,9 +38,7 @@ pub enum PagePermissions {
 const fn page_access_permissions(permissions: PagePermissions) -> u64 {
     match permissions {
         PagePermissions::KernelReadWrite | PagePermissions::KernelReadExecute => 0b00 << AP_SHIFT,
-        PagePermissions::KernelReadOnly | PagePermissions::KernelReadOnlyExecute => {
-            0b10 << AP_SHIFT
-        }
+        PagePermissions::KernelReadOnly | PagePermissions::KernelReadOnlyExecute => 0b10 << AP_SHIFT,
         PagePermissions::UserReadWrite => 0b01 << AP_SHIFT,
         PagePermissions::UserReadOnly => 0b11 << AP_SHIFT,
     }
@@ -53,48 +51,66 @@ const fn page_execute_permissions(permissions: PagePermissions) -> u64 {
     }
 }
 
+const fn memory_attribute(attribute_index: u64) -> u64 {
+    (attribute_index & 0b111) << ATTR_INDEX_SHIFT
+}
+
+const fn shareability(attribute_index: u64) -> u64 {
+    match attribute_index {
+        0 | 2 => INNER_SHAREABLE,
+        _ => 0,
+    }
+}
+
 pub const fn table_descriptor(address: u64) -> u64 {
     (address & OUTPUT_ADDRESS_MASK) | VALID | TABLE
 }
 
-pub const fn ram_block(address: u64) -> u64 {
+pub const fn l1_block(address: u64, attribute_index: u64, permissions: PagePermissions) -> u64 {
     (address & L1_BLOCK_ADDRESS_MASK)
         | VALID
         | BLOCK
-        | (ATTR_NORMAL << ATTR_INDEX_SHIFT)
-        | INNER_SHAREABLE
-        | ACCESS_FLAG
-        | UXN
-}
-
-pub const fn device_block(address: u64) -> u64 {
-    (address & L2_BLOCK_ADDRESS_MASK)
-        | VALID
-        | BLOCK
-        | (ATTR_DEVICE << ATTR_INDEX_SHIFT)
-        | ACCESS_FLAG
-        | PXN
-        | UXN
-}
-
-pub const fn ram_page(address: u64, permissions: PagePermissions) -> u64 {
-    (address & OUTPUT_ADDRESS_MASK)
-        | VALID
-        | TABLE
-        | (ATTR_NORMAL << ATTR_INDEX_SHIFT)
+        | memory_attribute(attribute_index)
         | page_access_permissions(permissions)
-        | INNER_SHAREABLE
+        | shareability(attribute_index)
         | ACCESS_FLAG
         | page_execute_permissions(permissions)
 }
 
-pub const fn ram_l2_block(address: u64) -> u64 {
+pub const fn l2_block(address: u64, attribute_index: u64, permissions: PagePermissions) -> u64 {
     (address & L2_BLOCK_ADDRESS_MASK)
         | VALID
         | BLOCK
-        | (ATTR_NORMAL << ATTR_INDEX_SHIFT)
-        | INNER_SHAREABLE
+        | memory_attribute(attribute_index)
+        | page_access_permissions(permissions)
+        | shareability(attribute_index)
         | ACCESS_FLAG
-        | PXN
-        | UXN
+        | page_execute_permissions(permissions)
+}
+
+pub const fn page_descriptor(address: u64, attribute_index: u64, permissions: PagePermissions) -> u64 {
+    (address & OUTPUT_ADDRESS_MASK)
+        | VALID
+        | TABLE
+        | memory_attribute(attribute_index)
+        | page_access_permissions(permissions)
+        | shareability(attribute_index)
+        | ACCESS_FLAG
+        | page_execute_permissions(permissions)
+}
+
+pub const fn ram_block(address: u64) -> u64 {
+    l1_block(address, ATTR_NORMAL_WB, PagePermissions::KernelReadWrite)
+}
+
+pub const fn device_block(address: u64) -> u64 {
+    l2_block(address, ATTR_DEVICE_NGNRNE, PagePermissions::KernelReadWrite)
+}
+
+pub const fn ram_page(address: u64, permissions: PagePermissions) -> u64 {
+    page_descriptor(address, ATTR_NORMAL_WB, permissions)
+}
+
+pub const fn ram_l2_block(address: u64) -> u64 {
+    l2_block(address, ATTR_NORMAL_WB, PagePermissions::KernelReadWrite)
 }

@@ -27,6 +27,7 @@ pub extern "C" fn kernel_main(fdt_address: usize) -> ! {
     match platform::bcm2711::mailbox::allocate_framebuffer() {
         Ok(info) => {
             let memory_discovery = memory::fdt::discover(fdt_address, &info);
+            graphics::panic::initialize(info.address, info.width, info.height, info.pitch);
             let mut display = Framebuffer::new(info);
             display.clear(BLACK);
 
@@ -61,6 +62,8 @@ pub extern "C" fn kernel_main(fdt_address: usize) -> ! {
                     core::hint::spin_loop();
                 }
             }
+
+            // arch::aarch64::exception::trigger_svc_test();
 
             logger.set_colors(GREEN, BLACK);
 

@@ -57,25 +57,16 @@ impl Framebuffer {
     }
 
     pub fn scroll_up(&mut self, rows: usize, color: u32) {
-        if rows == 0 {
-            return;
-        }
+        if rows == 0 { return; }
 
         let rows = rows.min(self.info.height);
         let words_per_row = self.info.pitch / 4;
-        let base = self.info.address as *mut u32;
         let remaining_rows = self.info.height - rows;
+        let base = self.info.address as *mut u32;
 
-        // Copy upward, from top to bottom, so overlapping regions remain safe.
-        for y in 0..remaining_rows {
-            for x in 0..words_per_row {
-                unsafe {
-                    let source = base.add((y + rows) * words_per_row + x);
-                    let destination = base.add(y * words_per_row + x);
-                    let pixel = core::ptr::read_volatile(source);
-                    core::ptr::write_volatile(destination, pixel);
-                }
-            }
+        // Move the framebuffer contents upward using an overlapping memory copy.
+        unsafe {
+            core::ptr::copy(base.add(rows * words_per_row), base, remaining_rows * words_per_row);
         }
 
         // Clear the newly exposed bottom rows.
