@@ -1,0 +1,22 @@
+[package]
+name = "amborvyn-desktop"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "amborvyn-desktop"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+
+[dependencies]
+fdt = "0.1.5"

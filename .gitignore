@@ -1,0 +1,26 @@
+# Rust build artefacts
+/target/
+
+# Generated kernel images and binaries
+/kernel8.img
+*.elf
+*.o
+*.a
+*.so
+*.map
+
+# Build and diagnostic output
+*.log
+*.dump
+*.dis
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Temporary files
+*.tmp
+*.bak
