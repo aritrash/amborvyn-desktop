@@ -6,3 +6,4 @@
 pub mod map;
 pub mod reservations;
 pub mod fdt;
+pub mod layout;
