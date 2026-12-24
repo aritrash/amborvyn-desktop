@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 use crate::arch::aarch64::timer;
-use crate::graphics::text::Console;
+use crate::console::Logger;
 use crate::graphics::text::console::{BLACK, GREEN, RED, WHITE, YELLOW};
 use crate::memory::fdt::{FdtError, MemoryDiscovery};
 
@@ -29,19 +29,19 @@ impl TestResults {
         Self { passed: 0, failed: 0, errors: 0 }
     }
 
-    fn pass(&mut self, console: &mut Console<'_>, name: &str) {
+    fn pass(&mut self, console: &mut Logger<'_, '_>, name: &str) {
         self.passed += 1;
         console.set_colors(GREEN, BLACK);
         let _ = writeln!(console, "[PASS] {}", name);
     }
 
-    fn fail(&mut self, console: &mut Console<'_>, name: &str) {
+    fn fail(&mut self, console: &mut Logger<'_, '_>, name: &str) {
         self.failed += 1;
         console.set_colors(RED, BLACK);
         let _ = writeln!(console, "[FAILED] {}", name);
     }
 
-    fn error(&mut self, console: &mut Console<'_>, name: &str) {
+    fn error(&mut self, console: &mut Logger<'_, '_>, name: &str) {
         self.errors += 1;
         console.set_colors(YELLOW, BLACK);
         let _ = writeln!(console, "[ERROR] {}", name);
@@ -52,7 +52,7 @@ impl TestResults {
     }
 }
 
-fn test_counter_frequency(console: &mut Console<'_>, results: &mut TestResults) -> u64 {
+fn test_counter_frequency(console: &mut Logger<'_, '_>, results: &mut TestResults) -> u64 {
     let frequency = timer::frequency();
 
     if frequency == 0 {
@@ -67,7 +67,7 @@ fn test_counter_frequency(console: &mut Console<'_>, results: &mut TestResults) 
     frequency
 }
 
-fn test_counter_monotonicity(console: &mut Console<'_>, results: &mut TestResults) {
+fn test_counter_monotonicity(console: &mut Logger<'_, '_>, results: &mut TestResults) {
     let first = timer::ticks();
     let second = timer::ticks();
 
@@ -78,7 +78,7 @@ fn test_counter_monotonicity(console: &mut Console<'_>, results: &mut TestResult
     }
 }
 
-fn test_delay_accuracy(console: &mut Console<'_>, results: &mut TestResults, frequency: u64) {
+fn test_delay_accuracy(console: &mut Logger<'_, '_>, results: &mut TestResults, frequency: u64) {
     if frequency == 0 {
         results.error(console, "Timer delay accuracy (frequency unavailable)");
         return;
@@ -104,7 +104,7 @@ fn test_delay_accuracy(console: &mut Console<'_>, results: &mut TestResults, fre
     }
 }
 
-fn test_memory_discovery(console: &mut Console<'_>, results: &mut TestResults, discovery: Result<MemoryDiscovery, FdtError>) -> Option<MemorySummary> {
+fn test_memory_discovery(console: &mut Logger<'_, '_>, results: &mut TestResults, discovery: Result<MemoryDiscovery, FdtError>) -> Option<MemorySummary> {
     let discovery = match discovery {
         Ok(discovery) => discovery,
         Err(error) => {
@@ -141,7 +141,7 @@ fn test_memory_discovery(console: &mut Console<'_>, results: &mut TestResults, d
     })
 }
 
-fn print_summary(console: &mut Console<'_>, results: &TestResults, memory: Option<&MemorySummary>) {
+fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
     console.set_colors(GREEN, BLACK);
     let _ = writeln!(console, "\n========================================");
     let _ = writeln!(console, "        AMBORVYN BOOT SUMMARY");
@@ -180,29 +180,29 @@ fn print_summary(console: &mut Console<'_>, results: &TestResults, memory: Optio
     let _ = writeln!(console, "========================================");
 }
 
-pub fn run(console: &mut Console<'_>, memory_discovery: Result<MemoryDiscovery, FdtError>) -> bool {
+pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery, FdtError>) -> bool {
     let mut results = TestResults::new();
 
-    console.set_colors(GREEN, BLACK);
-    let _ = writeln!(console, "\nAMBORVYN STARTUP DIAGNOSTICS");
-    console.set_colors(WHITE, BLACK);
-    let _ = writeln!(console, "--------------------------------");
+    logger.set_colors(GREEN, BLACK);
+    let _ = writeln!(logger, "\nAMBORVYN STARTUP DIAGNOSTICS");
+    logger.set_colors(WHITE, BLACK);
+    let _ = writeln!(logger, "--------------------------------");
 
-    let frequency = test_counter_frequency(console, &mut results);
-    test_counter_monotonicity(console, &mut results);
-    test_delay_accuracy(console, &mut results, frequency);
+    let frequency = test_counter_frequency(logger, &mut results);
+    test_counter_monotonicity(logger, &mut results);
+    test_delay_accuracy(logger, &mut results, frequency);
 
-    let memory = test_memory_discovery(console, &mut results, memory_discovery);
+    let memory = test_memory_discovery(logger, &mut results, memory_discovery);
 
-    console.set_colors(WHITE, BLACK);
-    let _ = writeln!(console, "--------------------------------");
-    let _ = writeln!(console, "[INFO] Passed: {}", results.passed);
-    let _ = writeln!(console, "[INFO] Failed: {}", results.failed);
-    let _ = writeln!(console, "[INFO] Errors: {}", results.errors);
+    logger.set_colors(WHITE, BLACK);
+    let _ = writeln!(logger, "--------------------------------");
+    let _ = writeln!(logger, "[INFO] Passed: {}", results.passed);
+    let _ = writeln!(logger, "[INFO] Failed: {}", results.failed);
+    let _ = writeln!(logger, "[INFO] Errors: {}", results.errors);
 
     let successful = results.successful();
 
-    print_summary(console, &results, memory.as_ref());
+    print_summary(logger, &results, memory.as_ref());
 
     successful
 }
