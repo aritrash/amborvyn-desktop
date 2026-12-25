@@ -82,6 +82,30 @@ pub fn read_sctlr_el1() -> u64 {
     value
 }
 
+/// Performs an actual EL1 stage-1 read translation using the hardware MMU.
+pub fn hardware_translate(virtual_address: u64) -> Option<u64> {
+    let par: u64;
+
+    unsafe {
+        core::arch::asm!(
+            "at s1e1r, {address}",
+            "isb",
+            "mrs {result}, PAR_EL1",
+            address = in(reg) virtual_address,
+            result = out(reg) par,
+            options(nostack, preserves_flags)
+        );
+    }
+
+    // PAR_EL1 bit 0 indicates a translation fault.
+    if par & 1 != 0 {
+        return None;
+    }
+
+    const PAR_OUTPUT_ADDRESS_MASK: u64 = 0x0000_0FFF_FFFF_F000;
+    Some((par & PAR_OUTPUT_ADDRESS_MASK) | (virtual_address & PAGE_MASK))
+}
+
 pub fn physical_address_bits() -> Result<u8, RegisterError> {
     let features = read_id_aa64mmfr0();
     let range = (features & ID_AA64MMFR0_PARANGE_MASK) as u8;

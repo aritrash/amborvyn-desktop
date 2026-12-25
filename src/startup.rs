@@ -24,6 +24,7 @@ struct TestResults {
     mmu_preparation_passed: bool,
     mmu_activation_readiness_passed: bool,
     mmu_activation_passed: bool,
+    mmu_hardware_translation_passed: bool,
 }
 
 struct MemorySummary {
@@ -44,6 +45,7 @@ impl TestResults {
             mmu_preparation_passed: false,
             mmu_activation_readiness_passed: false,
             mmu_activation_passed: false, 
+            mmu_hardware_translation_passed: false,
         }
     }
 
@@ -366,6 +368,99 @@ fn activate_mmu(logger: &mut Logger<'_, '_>, results: &mut TestResults, discover
     true
 }
 
+fn test_mmu_hardware_address(logger: &mut Logger<'_, '_>, results: &mut TestResults, name: &str, virtual_address: u64) -> bool {
+    match crate::memory::mmu::hardware_translate(virtual_address) {
+        Some(physical_address) if physical_address == virtual_address => {
+            results.pass(logger, name);
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] VA: {:#018x} -> PA: {:#018x}", virtual_address, physical_address);
+            true
+        }
+        Some(physical_address) => {
+            results.fail(logger, name);
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] VA: {:#018x} -> unexpected PA: {:#018x}", virtual_address, physical_address);
+            false
+        }
+        None => {
+            results.fail(logger, name);
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] Hardware translation fault at VA: {:#018x}", virtual_address);
+            false
+        }
+    }
+}
+
+fn test_mmu_hardware_translation(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery: &MemoryDiscovery) -> bool {
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "\n[MMU] Testing hardware-backed stage-1 translations");
+
+    let kernel = layout::current();
+    let mut all_passed = true;
+
+    // Kernel text.
+    if kernel.text_start < kernel.text_end {
+        all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: kernel text", kernel.text_start);
+    } else {
+        results.fail(logger, "MMU hardware translation: kernel text section unavailable");
+        all_passed = false;
+    }
+
+    // Kernel writable memory: prefer BSS, otherwise use initialized data.
+    let writable_address = if kernel.bss_start < kernel.bss_end {
+        Some(kernel.bss_start + (kernel.bss_end - kernel.bss_start) / 2)
+    } else if kernel.data_start < kernel.data_end {
+        Some(kernel.data_start + (kernel.data_end - kernel.data_start) / 2)
+    } else {
+        None
+    };
+
+    if let Some(address) = writable_address {
+        all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: kernel writable memory", address);
+    } else {
+        results.fail(logger, "MMU hardware translation: kernel writable section unavailable");
+        all_passed = false;
+    }
+
+    // Active CPU stack.
+    let stack_pointer: u64;
+    unsafe {
+        core::arch::asm!("mov {}, sp", out(reg) stack_pointer, options(nomem, nostack, preserves_flags));
+    }
+
+    if stack_pointer >= kernel.stack_bottom && stack_pointer < kernel.stack_top {
+        let stack_page = stack_pointer & !0xFFF;
+        all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: active stack", stack_page);
+    } else {
+        results.fail(logger, "MMU hardware translation: active stack outside linker boundaries");
+        logger.set_colors(WHITE, BLACK);
+        let _ = writeln!(logger, "[INFO] SP: {:#018x}", stack_pointer);
+        all_passed = false;
+    }
+
+    // Firmware framebuffer reservation.
+    if let Some(reservation) = discovery.reservations.iter().find(|reservation| matches!(&reservation.reason, crate::memory::reservations::ReservationReason::Framebuffer)) {
+        all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: framebuffer", reservation.base);
+    } else {
+        results.fail(logger, "MMU hardware translation: framebuffer reservation unavailable");
+        all_passed = false;
+    }
+
+    // Flattened device tree reservation.
+    if let Some(reservation) = discovery.reservations.iter().find(|reservation| matches!(&reservation.reason, crate::memory::reservations::ReservationReason::DeviceTree)) {
+        all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: FDT", reservation.base);
+    } else {
+        results.fail(logger, "MMU hardware translation: FDT reservation unavailable");
+        all_passed = false;
+    }
+
+    // BCM2711 peripheral aperture.
+    all_passed &= test_mmu_hardware_address(logger, results, "MMU hardware translation: peripheral aperture", crate::platform::PERIPHERAL_BASE);
+
+    results.mmu_hardware_translation_passed = all_passed;
+    all_passed
+}
+
 fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
     console.set_colors(GREEN, BLACK);
     let _ = writeln!(console, "\n========================================");
@@ -383,6 +478,7 @@ fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Op
     let _ = writeln!(console, "MMU Preparation    [{}]", if results.mmu_preparation_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "MMU Readiness      [{}]", if results.mmu_activation_readiness_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "MMU Activation     [{}]", if results.mmu_activation_passed { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "MMU Hardware Test  [{}]", if results.mmu_hardware_translation_passed { " PASS " } else { "FAILED" });
 
     let _ = writeln!(console, "----------------------------------------");
     let _ = writeln!(console, "Tests Passed       {}", results.passed);
@@ -450,6 +546,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
             prepare_mmu(logger, &mut results, discovery)
                 && test_mmu_activation_readiness(logger, &mut results, discovery)
                 && activate_mmu(logger, &mut results, discovery)
+                && test_mmu_hardware_translation(logger, &mut results, discovery)
         }
         _ => {
             logger.error("[ERROR] MMU activation skipped: prerequisites unavailable");

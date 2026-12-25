@@ -59,3 +59,8 @@ pub fn activation_ready(discovery: &crate::memory::fdt::MemoryDiscovery) -> bool
     let root = tables::root_address();
     tables::validate(discovery) && registers::activation_ready(root)
 }
+
+/// Performs a hardware-backed EL1 stage-1 address translation.
+pub fn hardware_translate(virtual_address: u64) -> Option<u64> {
+    registers::hardware_translate(virtual_address)
+}
