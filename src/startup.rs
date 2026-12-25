@@ -22,6 +22,8 @@ struct TestResults {
     exception_vectors_passed: bool,
     buddy_allocator_passed: bool,
     mmu_preparation_passed: bool,
+    mmu_activation_readiness_passed: bool,
+    mmu_activation_passed: bool,
 }
 
 struct MemorySummary {
@@ -32,7 +34,17 @@ struct MemorySummary {
 
 impl TestResults {
     const fn new() -> Self {
-        Self { passed: 0, failed: 0, errors: 0, layout_passed: false, exception_vectors_passed: false, buddy_allocator_passed: false, mmu_preparation_passed: false }
+        Self { 
+            passed: 0, 
+            failed: 0, 
+            errors: 0, 
+            layout_passed: false, 
+            exception_vectors_passed: false, 
+            buddy_allocator_passed: false, 
+            mmu_preparation_passed: false,
+            mmu_activation_readiness_passed: false,
+            mmu_activation_passed: false, 
+        }
     }
 
     fn pass(&mut self, console: &mut Logger<'_, '_>, name: &str) {
@@ -303,6 +315,57 @@ fn prepare_mmu(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery
     }
 }
 
+fn test_mmu_activation_readiness(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery: &MemoryDiscovery) -> bool {
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "\n[MMU] Checking activation readiness");
+
+    if crate::memory::mmu::activation_ready(discovery) {
+        results.mmu_activation_readiness_passed = true;
+        results.pass(logger, "MMU activation readiness");
+        logger.set_colors(WHITE, BLACK);
+        let _ = writeln!(logger, "[INFO] Translation tables remain valid");
+        let _ = writeln!(logger, "[INFO] MAIR_EL1 configuration verified");
+        let _ = writeln!(logger, "[INFO] TCR_EL1 configuration verified");
+        let _ = writeln!(logger, "[INFO] TTBR0_EL1 root table verified");
+        let _ = writeln!(logger, "[INFO] SCTLR_EL1.M = 0 (translation disabled)");
+        return true;
+    }
+
+    results.fail(logger, "MMU activation readiness");
+    false
+}
+
+fn activate_mmu(logger: &mut Logger<'_, '_>, results: &mut TestResults, discovery: &MemoryDiscovery) -> bool {
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "\n[MMU] Beginning stage-1 translation activation");
+
+    if !crate::memory::mmu::activation_ready(discovery) {
+        results.fail(logger, "MMU pre-activation register and mapping verification");
+        return false;
+    }
+
+    logger.set_colors(WHITE, BLACK);
+    let _ = writeln!(logger, "[INFO] MAIR_EL1 verified");
+    let _ = writeln!(logger, "[INFO] TCR_EL1 verified");
+    let _ = writeln!(logger, "[INFO] TTBR0_EL1 verified");
+    let _ = writeln!(logger, "[INFO] Translation tables validated");
+    let _ = writeln!(logger, "[INFO] SCTLR_EL1.M = 0");
+
+    if !crate::memory::mmu::activate() {
+        results.fail(logger, "MMU stage-1 translation activation");
+        return false;
+    }
+
+    results.mmu_activation_passed = true;
+    results.pass(logger, "MMU stage-1 translation activation");
+
+    logger.set_colors(WHITE, BLACK);
+    let _ = writeln!(logger, "[INFO] SCTLR_EL1.M = 1");
+    let _ = writeln!(logger, "[INFO] AArch64 stage-1 address translation enabled");
+
+    true
+}
+
 fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
     console.set_colors(GREEN, BLACK);
     let _ = writeln!(console, "\n========================================");
@@ -318,6 +381,8 @@ fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Op
     let _ = writeln!(console, "Kernel Layout      [{}]", if results.layout_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "Exception Vectors  [{}]", if results.exception_vectors_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "MMU Preparation    [{}]", if results.mmu_preparation_passed { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "MMU Readiness      [{}]", if results.mmu_activation_readiness_passed { " PASS " } else { "FAILED" });
+    let _ = writeln!(console, "MMU Activation     [{}]", if results.mmu_activation_passed { " PASS " } else { "FAILED" });
 
     let _ = writeln!(console, "----------------------------------------");
     let _ = writeln!(console, "Tests Passed       {}", results.passed);
@@ -381,13 +446,17 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     };
 
     let mmu_passed = match (discovery.as_ref(), buddy_passed) {
-        (Some(discovery), true) => prepare_mmu(logger, &mut results, discovery),
+        (Some(discovery), true) => {
+            prepare_mmu(logger, &mut results, discovery)
+                && test_mmu_activation_readiness(logger, &mut results, discovery)
+                && activate_mmu(logger, &mut results, discovery)
+        }
         _ => {
-            logger.error("[ERROR] MMU preparation skipped: buddy allocator unavailable");
+            logger.error("[ERROR] MMU activation skipped: prerequisites unavailable");
             false
         }
     };
-
+    
     logger.set_colors(WHITE, BLACK);
     let _ = writeln!(logger, "--------------------------------");
     let _ = writeln!(logger, "[INFO] Passed: {}", results.passed);

@@ -374,89 +374,169 @@ fn leaf_descriptor(virtual_address: u64) -> Option<u64> {
     }
 }
 
+/// Checks the memory attribute, access permissions, shareability and execute-never flags.
+fn descriptor_matches(descriptor: u64, attribute: u64, permissions: descriptors::PagePermissions) -> bool {
+    const CHECK_MASK: u64 = (0b111 << 2) | (0b11 << 6) | (0b11 << 8) | (1 << 10) | (1 << 53) | (1 << 54);
+    let expected = descriptors::page_descriptor(0, attribute, permissions);
+    descriptor & CHECK_MASK == expected & CHECK_MASK
+}
+
 pub fn validate(discovery: &MemoryDiscovery) -> bool {
     let layout = crate::memory::layout::current();
     if !crate::memory::layout::validate(&layout) {
         return false;
     }
 
+    let kernel_start = align_down(layout.start, PAGE_SIZE);
+    let Some(kernel_end) = align_up(layout.end, PAGE_SIZE) else { return false; };
+
+    let mut fdt_range = None;
+
+    for reservation in discovery.reservations.iter() {
+        if reservation.reason == ReservationReason::DeviceTree {
+            let Some(end) = reservation.base.checked_add(reservation.size) else { return false; };
+            let Some(aligned_end) = align_up(end, PAGE_SIZE) else { return false; };
+            let start = align_down(reservation.base, PAGE_SIZE);
+            if aligned_end <= start {
+                return false;
+            }
+            fdt_range = Some((start, aligned_end));
+        }
+    }
+
+    let Some((fdt_start, fdt_end)) = fdt_range else { return false; };
+
+    // Validate ordinary RAM identity mappings and permissions.
     for region in discovery.memory.iter() {
-        if region.region_type != MemoryRegionType::Ram {
+        if region.region_type != MemoryRegionType::Ram || !region.is_valid() {
             continue;
         }
+
         let Some(end) = region.base.checked_add(region.size) else { return false; };
         let mut address = align_down(region.base, PAGE_SIZE);
+
         while address < end {
             if translate_address(address) != Some(address) {
                 return false;
             }
+
+            let overridden = (address >= kernel_start && address < kernel_end)
+                || (address >= fdt_start && address < fdt_end);
+
+            if !overridden {
+                let Some(entry) = leaf_descriptor(address) else { return false; };
+
+                if !descriptor_matches(
+                    entry,
+                    ATTR_NORMAL_WB,
+                    descriptors::PagePermissions::KernelReadWrite,
+                ) {
+                    return false;
+                }
+            }
+
             address += PAGE_SIZE;
         }
     }
 
-    let mut address = align_down(layout.start, PAGE_SIZE);
-    let Some(kernel_end) = align_up(layout.end, PAGE_SIZE) else { return false; };
+    // Validate kernel section permissions.
+    let mut address = kernel_start;
+
     while address < kernel_end {
-        let Some(l3) = (unsafe { l2_table_for(address) }) else { return false; };
-        let entry = unsafe {
-            let l2_entry = core::ptr::read_volatile(core::ptr::addr_of!((*l3).entries[l2_index(address)]));
-            if l2_entry & 0b11 != 0b11 { return false; }
-            let table = table_at(l2_entry & descriptors::OUTPUT_ADDRESS_MASK);
-            core::ptr::read_volatile(core::ptr::addr_of!((*table).entries[l3_index(address)]))
-        };
-        let expected = descriptors::page_descriptor(address, ATTR_NORMAL_WB, kernel_permissions(address, &layout));
-        if entry != expected {
+        let Some(entry) = leaf_descriptor(address) else { return false; };
+
+        if !descriptor_matches(
+            entry,
+            ATTR_NORMAL_WB,
+            kernel_permissions(address, &layout),
+        ) {
             return false;
         }
+
+        if translate_address(address) != Some(address) {
+            return false;
+        }
+
         address += PAGE_SIZE;
     }
+
+    // Validate framebuffer memory attributes and permissions.
+    let mut framebuffer_found = false;
 
     for reservation in discovery.reservations.iter() {
         match reservation.reason {
             ReservationReason::Framebuffer => {
+                framebuffer_found = true;
+
+                let Some(end) = reservation.base.checked_add(reservation.size) else { return false; };
+                let Some(aligned_end) = align_up(end, PAGE_SIZE) else { return false; };
                 let mut page = align_down(reservation.base, PAGE_SIZE);
-                let Some(end) = align_up(reservation.base + reservation.size, PAGE_SIZE) else { return false; };
-                while page < end {
-                    let Some(l3) = (unsafe { l2_table_for(page) }) else { return false; };
-                    let l2_entry = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*l3).entries[l2_index(page)])) };
-                    if l2_entry & 0b11 != 0b11 { return false; }
-                    let table = unsafe { table_at(l2_entry & descriptors::OUTPUT_ADDRESS_MASK) };
-                    let entry = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*table).entries[l3_index(page)])) };
-                    if (entry >> 2) & 0b111 != ATTR_NORMAL_NC {
+
+                if aligned_end <= page {
+                    return false;
+                }
+
+                while page < aligned_end {
+                    let Some(entry) = leaf_descriptor(page) else { return false; };
+
+                    if translate_address(page) != Some(page)
+                        || !descriptor_matches(
+                            entry,
+                            ATTR_NORMAL_NC,
+                            descriptors::PagePermissions::KernelReadWrite,
+                        )
+                    {
                         return false;
                     }
+
                     page += PAGE_SIZE;
                 }
             }
+
             ReservationReason::DeviceTree => {
-                let mut page = align_down(reservation.base, PAGE_SIZE);
-                let Some(end) = align_up(reservation.base + reservation.size, PAGE_SIZE) else { return false; };
-                while page < end {
-                    let Some(l3) = (unsafe { l2_table_for(page) }) else { return false; };
-                    let l2_entry = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*l3).entries[l2_index(page)])) };
-                    if l2_entry & 0b11 != 0b11 { return false; }
-                    let table = unsafe { table_at(l2_entry & descriptors::OUTPUT_ADDRESS_MASK) };
-                    let entry = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*table).entries[l3_index(page)])) };
-                    if (entry >> 2) & 0b111 != ATTR_NORMAL_WB || entry & (1 << 7) == 0 {
+                let mut page = fdt_start;
+
+                while page < fdt_end {
+                    let Some(entry) = leaf_descriptor(page) else { return false; };
+
+                    if translate_address(page) != Some(page)
+                        || !descriptor_matches(
+                            entry,
+                            ATTR_NORMAL_WB,
+                            descriptors::PagePermissions::KernelReadOnly,
+                        )
+                    {
                         return false;
                     }
+
                     page += PAGE_SIZE;
                 }
             }
+
             _ => {}
         }
     }
 
+    if !framebuffer_found {
+        return false;
+    }
+
+    // Validate the complete peripheral aperture.
     let mut device = crate::platform::PERIPHERAL_BASE;
+
     while device < crate::platform::PERIPHERAL_END {
-        if translate_address(device) != Some(device) {
+        let Some(entry) = leaf_descriptor(device) else { return false; };
+
+        if translate_address(device) != Some(device)
+            || !descriptor_matches(
+                entry,
+                ATTR_DEVICE_NGNRNE,
+                descriptors::PagePermissions::KernelReadWrite,
+            )
+        {
             return false;
         }
-        let Some(l2) = (unsafe { l2_table_for(device) }) else { return false; };
-        let entry = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*l2).entries[l2_index(device)])) };
-        if (entry >> 2) & 0b111 != ATTR_DEVICE_NGNRNE || entry & (1 << 53) == 0 || entry & (1 << 54) == 0 {
-            return false;
-        }
+
         device += L2_BLOCK_SIZE;
     }
 

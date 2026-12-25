@@ -53,3 +53,9 @@ pub fn unmap_page(virtual_address: u64) -> bool {
 pub fn translate_address(virtual_address: u64) -> Option<u64> {
     tables::translate_address(virtual_address)
 }
+
+/// Verifies that the translation tables and EL1 registers are ready for activation.
+pub fn activation_ready(discovery: &crate::memory::fdt::MemoryDiscovery) -> bool {
+    let root = tables::root_address();
+    tables::validate(discovery) && registers::activation_ready(root)
+}

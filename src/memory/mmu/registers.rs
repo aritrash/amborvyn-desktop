@@ -175,6 +175,24 @@ pub fn configure(root_table: u64) -> Result<(), RegisterError> {
     Ok(())
 }
 
+/// Verifies that EL1 translation registers are configured and translation remains disabled.
+pub fn activation_ready(root_table: u64) -> bool {
+    if root_table == 0 || root_table & PAGE_MASK != 0 { return false; }
+    let physical_limit = match physical_address_limit() { Ok(limit) => limit, Err(_) => return false };
+    if root_table >= physical_limit { return false; }
+    if validate_translation_granule().is_err() { return false; }
+
+    let features = read_id_aa64mmfr0();
+    let expected_tcr = TCR_T0SZ | TCR_IRGN0_WBWA | TCR_ORGN0_WBWA | TCR_SH0_INNER | TCR_EPD1 | ((features & ID_AA64MMFR0_PARANGE_MASK) << 32);
+    let tcr_mask = TCR_T0SZ_MASK | TCR_IRGN0_MASK | TCR_ORGN0_MASK | TCR_SH0_MASK | TCR_EPD1_MASK | TCR_IPS_MASK;
+    let ttbr_mask = 0x0000_FFFF_FFFF_F000;
+
+    read_mair_el1() == MAIR_VALUE
+        && read_tcr_el1() & tcr_mask == expected_tcr & tcr_mask
+        && read_ttbr0_el1() & ttbr_mask == root_table
+        && read_sctlr_el1() & SCTLR_M == 0
+}
+
 pub fn enable_translation() -> Result<(), RegisterError> {
     let mut sctlr = read_sctlr_el1();
 
