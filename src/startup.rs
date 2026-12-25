@@ -4,12 +4,12 @@
  */
 
 use core::fmt::Write;
-use crate::arch::aarch64::timer;
 use crate::console::Logger;
 use crate::graphics::text::console::{BLACK, GREEN, RED, WHITE, YELLOW};
 use crate::memory::fdt::{FdtError, MemoryDiscovery};
 use crate::memory::layout;
-use crate::arch::aarch64::{cpu, percpu, exception};
+use crate::arch::aarch64::{cache, cpu, percpu, exception, timer};
+use crate::platform::bcm2711::pcie;
 
 const TEST_DELAY_MS: u64 = 100;
 const DELAY_TOLERANCE_PERCENT: u128 = 5;
@@ -25,6 +25,7 @@ struct TestResults {
     mmu_activation_readiness_passed: bool,
     mmu_activation_passed: bool,
     mmu_hardware_translation_passed: bool,
+    gpt_parser_passed: bool,
 }
 
 struct MemorySummary {
@@ -46,6 +47,7 @@ impl TestResults {
             mmu_activation_readiness_passed: false,
             mmu_activation_passed: false, 
             mmu_hardware_translation_passed: false,
+            gpt_parser_passed: false,
         }
     }
 
@@ -121,6 +123,30 @@ fn test_delay_accuracy(console: &mut Logger<'_, '_>, results: &mut TestResults, 
         results.pass(console, "Generic timer delay accuracy");
     } else {
         results.fail(console, "Generic timer delay accuracy");
+    }
+}
+
+fn test_cache_primitives(console: &mut Logger<'_, '_>, results: &mut TestResults) {
+    let line_size = cache::data_cache_line_size();
+
+    console.set_colors(WHITE, BLACK);
+    let _ = writeln!(console, "[INFO] Data cache line size: {} bytes", line_size);
+
+    if line_size >= 4 && line_size.is_power_of_two() {
+        results.pass(console, "AArch64 data-cache line-size discovery");
+    } else {
+        results.fail(console, "AArch64 data-cache line-size discovery");
+    }
+
+    let probe = 0u8;
+    let zero_length_passed = unsafe {
+        cache::clean_to_poc(&probe, 0).is_ok()
+    };
+
+    if zero_length_passed {
+        results.pass(console, "AArch64 zero-length cache range handling");
+    } else {
+        results.fail(console, "AArch64 zero-length cache range handling");
     }
 }
 
@@ -469,7 +495,18 @@ fn test_storage_geometry(logger: &mut Logger<'_, '_>, results: &mut TestResults)
     }
 }
 
-fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
+fn test_gpt_parser(logger: &mut Logger<'_, '_>, results: &mut TestResults) {
+    let diagnostic = crate::drivers::storage::gpt::self_test_diagnostic();
+    results.gpt_parser_passed = diagnostic == "GPT PASS: primary and backup recovery";
+
+    if results.gpt_parser_passed {
+        results.pass(logger, "GPT header, partition and backup recovery");
+    } else {
+        results.fail(logger, diagnostic);
+    }
+}
+
+fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>, pcie: Option<&pcie::PcieDmaTopology>) {
     console.set_colors(GREEN, BLACK);
     let _ = writeln!(console, "\n========================================");
     let _ = writeln!(console, "        AMBORVYN BOOT SUMMARY");
@@ -487,6 +524,7 @@ fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Op
     let _ = writeln!(console, "MMU Readiness      [{}]", if results.mmu_activation_readiness_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "MMU Activation     [{}]", if results.mmu_activation_passed { " PASS " } else { "FAILED" });
     let _ = writeln!(console, "MMU Hardware Test  [{}]", if results.mmu_hardware_translation_passed { " PASS " } else { "FAILED" });
+        let _ = writeln!(console, "GPT Partitioning   [{}]", if results.gpt_parser_passed { " PASS " } else { "FAILED" });
 
     let _ = writeln!(console, "----------------------------------------");
     let _ = writeln!(console, "Tests Passed       {}", results.passed);
@@ -501,6 +539,16 @@ fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Op
         let _ = writeln!(console, "Reservations       {}", memory.reservations);
     } else {
         let _ = writeln!(console, "Memory             UNAVAILABLE");
+    }
+
+    if let Some(topology) = pcie {
+        if let Some(range) = topology.dma_ranges().first() {
+            let _ = writeln!(console, "PCIe DMA           [PASS] PCI {:#018x} -> CPU {:#018x} | {} MiB", range.pci_base, range.cpu_base, range.size / (1024 * 1024));
+        } else {
+            let _ = writeln!(console, "PCIe DMA           [UNAVAILABLE]");
+        }
+    } else {
+        let _ = writeln!(console, "PCIe DMA           [UNAVAILABLE]");
     }
 
     let _ = writeln!(console, "----------------------------------------");
@@ -525,6 +573,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     logger.set_colors(WHITE, BLACK);
     let _ = writeln!(logger, "--------------------------------");
 
+    test_cache_primitives(logger, &mut results);
     let frequency = test_counter_frequency(logger, &mut results);
     test_counter_monotonicity(logger, &mut results);
     test_delay_accuracy(logger, &mut results, frequency);
@@ -532,6 +581,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     test_percpu_initialization(logger, &mut results);
     test_kernel_layout(logger, &mut results);
     test_storage_geometry(logger, &mut results);
+    test_gpt_parser(logger, &mut results);
 
     let memory_result = test_memory_discovery(logger, &mut results, memory_discovery);
 
@@ -539,6 +589,47 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
         Some((discovery, summary)) => (Some(discovery), Some(summary)),
         None => (None, None),
     };
+
+    let pcie_topology = match discovery.as_ref() {
+        Some(discovery) => match pcie::discover(discovery.fdt_address as usize, discovery.fdt_size) {
+            Ok(topology) => Some(topology),
+            Err(error) => {
+                logger.set_colors(WHITE, BLACK);
+                let _ = writeln!(logger, "[INFO] PCIe discovery unavailable: {:?}", error);
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(discovery) = discovery.as_ref() {
+        logger.set_colors(WHITE, BLACK);
+        let _ = writeln!(logger, "\n[PCIe] Discovering BCM2711 PCIe DMA topology");
+
+        match pcie::discover(discovery.fdt_address as usize, discovery.fdt_size) {
+            Ok(topology) => {
+                let _ = writeln!(logger, "[INFO] PCIe host: {}", topology.host_compatible);
+                let _ = writeln!(logger, "[INFO] PCIe register base: {:#018x}", topology.register_base);
+
+                for (index, range) in topology.dma_ranges().iter().enumerate() {
+                    let _ = writeln!(
+                        logger,
+                        "[INFO] DMA range {}: PCI {:#018x} -> CPU {:#018x}, size {:#018x}",
+                        index,
+                        range.pci_base,
+                        range.cpu_base,
+                        range.size
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(logger, "[INFO] PCIe DMA topology unavailable: {:?}", error);
+            }
+        }
+    } else {
+        logger.set_colors(WHITE, BLACK);
+        let _ = writeln!(logger, "[INFO] PCIe discovery skipped: validated FDT unavailable");
+    }
 
     test_exception_vectors(logger, &mut results);
 
@@ -570,7 +661,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     let _ = writeln!(logger, "[INFO] Errors: {}", results.errors);
 
     let successful = results.successful() && mmu_passed;
-    print_summary(logger, &results, memory.as_ref());
+    print_summary(logger, &results, memory.as_ref(), pcie_topology.as_ref());
 
     successful
 }

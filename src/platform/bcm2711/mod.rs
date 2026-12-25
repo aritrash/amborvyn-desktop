@@ -4,6 +4,7 @@
  */
 
 pub mod mailbox;
+pub mod pcie;
 
 // BCM2711 low-peripheral physical address map.
 pub const MAIN_PERIPHERAL_BASE: u64 = 0xFC00_0000;

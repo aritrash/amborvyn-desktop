@@ -7,3 +7,4 @@ pub mod cpu;
 pub mod timer;
 pub mod percpu;
 pub mod exception;
+pub mod cache;

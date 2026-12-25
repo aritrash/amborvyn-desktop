@@ -4,6 +4,7 @@
  */
 
 pub mod block;
+pub mod gpt;
 pub mod sector;
 pub mod tests;
 
