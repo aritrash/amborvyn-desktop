@@ -12,6 +12,7 @@ mod graphics;
 mod platform;
 mod memory;
 mod console;
+mod drivers;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;

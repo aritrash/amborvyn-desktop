@@ -461,6 +461,14 @@ fn test_mmu_hardware_translation(logger: &mut Logger<'_, '_>, results: &mut Test
     all_passed
 }
 
+fn test_storage_geometry(logger: &mut Logger<'_, '_>, results: &mut TestResults) {
+    if crate::drivers::storage::tests::run() {
+        results.pass(logger, "Block-device geometry and sector validation");
+    } else {
+        results.fail(logger, "Block-device geometry and sector validation");
+    }
+}
+
 fn print_summary(console: &mut Logger<'_, '_>, results: &TestResults, memory: Option<&MemorySummary>) {
     console.set_colors(GREEN, BLACK);
     let _ = writeln!(console, "\n========================================");
@@ -523,6 +531,7 @@ pub fn run(logger: &mut Logger<'_, '_>, memory_discovery: Result<MemoryDiscovery
     test_cpu_topology(logger, &mut results);
     test_percpu_initialization(logger, &mut results);
     test_kernel_layout(logger, &mut results);
+    test_storage_geometry(logger, &mut results);
 
     let memory_result = test_memory_discovery(logger, &mut results, memory_discovery);
 
