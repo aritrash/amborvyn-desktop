@@ -64,3 +64,8 @@ pub fn activation_ready(discovery: &crate::memory::fdt::MemoryDiscovery) -> bool
 pub fn hardware_translate(virtual_address: u64) -> Option<u64> {
     registers::hardware_translate(virtual_address)
 }
+
+/// Maps a page using the Device-nGnRnE memory attribute.
+pub fn map_device_page(virtual_address: u64, physical_address: u64) -> bool {
+    tables::map_device_page(virtual_address, physical_address)
+}

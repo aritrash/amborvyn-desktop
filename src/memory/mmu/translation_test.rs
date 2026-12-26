@@ -1,16 +1,18 @@
 /*
  * Filename: translation_test.rs
- * Purpose: Verifies general-purpose AArch64 virtual memory mapping, translation and failure handling.
+ * Purpose: Verifies Pi 4-safe AArch64 virtual memory mapping, translation and failure handling.
  */
 
 use super::PagePermissions;
 use crate::memory::buddy;
 
-const TEST_VIRTUAL_ADDRESS_1: u64 = 0x8000_0000;
-const TEST_VIRTUAL_ADDRESS_2: u64 = 0x8000_1000;
-const TEST_VIRTUAL_ADDRESS_3: u64 = 0x8020_0000;
+const TEST_VIRTUAL_ADDRESS_1: u64 = 0x1_0000_0000;
+const TEST_VIRTUAL_ADDRESS_2: u64 = 0x1_0000_1000;
+const TEST_VIRTUAL_ADDRESS_3: u64 = 0x1_0020_0000;
+
 #[cfg(not(feature = "pi4"))]
 const RAM_IDENTITY_ADDRESS: u64 = 0x4000_0000;
+
 #[cfg(feature = "pi4")]
 const RAM_IDENTITY_ADDRESS: u64 = 0x0000_0000;
 
@@ -27,11 +29,14 @@ fn report(name: &str, passed: bool) {
 fn verify_transactional_allocation(physical_address: u64) -> bool {
     crate::uart_puts("\n[MMU] Testing buddy-backed page-table allocation...\n");
 
-    const BASE: u64 = 0x8000_0000;
+    const BASE: u64 = 0x1_8000_0000;
+
     #[cfg(not(feature = "pi4"))]
     const SECOND_L1_ADDRESS: u64 = 0xC000_0000;
+
     #[cfg(feature = "pi4")]
-    const SECOND_L1_ADDRESS: u64 = 0x1_0000_0000;
+    const SECOND_L1_ADDRESS: u64 = 0x2_0000_0000;
+
     const MAPPINGS: usize = 30;
     const L2_STRIDE: u64 = 0x20_0000;
 
@@ -52,16 +57,14 @@ fn verify_transactional_allocation(physical_address: u64) -> bool {
     report("Multiple dynamically allocated L3 tables", mappings_passed);
 
     let second_l1_mapped = mappings_passed
-        && super::map_page(
-            SECOND_L1_ADDRESS,
-            physical_address,
-            PagePermissions::KernelReadWrite,
-        );
+        && super::map_page(SECOND_L1_ADDRESS, physical_address, PagePermissions::KernelReadWrite);
+
     report("Dynamic L2 allocation", second_l1_mapped);
 
     let allocation_passed = mappings_passed && second_l1_mapped;
     let allocated_pages = free_before.checked_sub(unsafe { buddy::free_pages() });
     let accounting_passed = allocation_passed && allocated_pages == Some((MAPPINGS + 3) as u64);
+
     report("Buddy allocation accounting", accounting_passed);
 
     let mut cleanup_passed = true;
@@ -76,14 +79,13 @@ fn verify_transactional_allocation(physical_address: u64) -> bool {
 
     let free_after = unsafe { buddy::free_pages() };
     let reclamation_passed = cleanup_passed && free_after == free_before;
-    report(
-        "Page-table reclamation restores physical pages",
-        reclamation_passed,
-    );
+
+    report("Page-table reclamation restores physical pages", reclamation_passed);
 
     let mappings_removed = super::translate_address(SECOND_L1_ADDRESS).is_none()
         && super::translate_address(BASE).is_none()
         && super::translate_address(BASE + (MAPPINGS - 1) as u64 * L2_STRIDE).is_none();
+
     report("Dynamic mapping cleanup", mappings_removed);
 
     allocation_passed && accounting_passed && reclamation_passed && mappings_removed
@@ -100,9 +102,7 @@ pub fn run() -> bool {
     let physical_2 = match unsafe { buddy::allocate_page() } {
         Some(address) => address,
         None => {
-            unsafe {
-                buddy::free_page(physical_1);
-            }
+            unsafe { buddy::free_page(physical_1); }
             return false;
         }
     };
@@ -129,32 +129,25 @@ pub fn run() -> bool {
     crate::uart_puts("\n");
 
     // Test 1: Multiple pages in the same L3 table.
-    let mapped_1 = super::map_page(
-        TEST_VIRTUAL_ADDRESS_1,
-        physical_1,
-        PagePermissions::KernelReadWrite,
-    );
+
+    let mapped_1 = super::map_page(TEST_VIRTUAL_ADDRESS_1, physical_1, PagePermissions::KernelReadWrite);
+
     let mapped_2 = mapped_1
-        && super::map_page(
-            TEST_VIRTUAL_ADDRESS_2,
-            physical_2,
-            PagePermissions::KernelReadWrite,
-        );
+        && super::map_page(TEST_VIRTUAL_ADDRESS_2, physical_2, PagePermissions::KernelReadWrite);
 
     // Test 2: A mapping requiring another L3 table.
+
     let mapped_3 = mapped_2
-        && super::map_page(
-            TEST_VIRTUAL_ADDRESS_3,
-            physical_3,
-            PagePermissions::KernelReadWrite,
-        );
+        && super::map_page(TEST_VIRTUAL_ADDRESS_3, physical_3, PagePermissions::KernelReadWrite);
 
     let mapping_passed = mapped_1 && mapped_2 && mapped_3;
+
     report("Multiple page mapping", mapping_passed);
     passed &= mapping_passed;
 
     if mapping_passed {
         // Test 3: Verify all three physical translations.
+
         let translated_1 = super::translate_address(TEST_VIRTUAL_ADDRESS_1);
         let translated_2 = super::translate_address(TEST_VIRTUAL_ADDRESS_2);
         let translated_3 = super::translate_address(TEST_VIRTUAL_ADDRESS_3);
@@ -175,6 +168,7 @@ pub fn run() -> bool {
         passed &= translation_passed;
 
         // Test 4: Verify writes through virtual addresses.
+
         unsafe {
             core::ptr::write_volatile(TEST_VIRTUAL_ADDRESS_1 as *mut u64, TEST_PATTERN_1);
             core::ptr::write_volatile(TEST_VIRTUAL_ADDRESS_2 as *mut u64, TEST_PATTERN_2);
@@ -185,72 +179,77 @@ pub fn run() -> bool {
         let actual_2 = unsafe { core::ptr::read_volatile(physical_2 as *const u64) };
         let actual_3 = unsafe { core::ptr::read_volatile(physical_3 as *const u64) };
 
-        let access_passed =
-            actual_1 == TEST_PATTERN_1 && actual_2 == TEST_PATTERN_2 && actual_3 == TEST_PATTERN_3;
+        let access_passed = actual_1 == TEST_PATTERN_1
+            && actual_2 == TEST_PATTERN_2
+            && actual_3 == TEST_PATTERN_3;
 
         report("Virtual write / physical read", access_passed);
         passed &= access_passed;
 
         // Test 5: Duplicate virtual mapping must be rejected.
+
         let duplicate_rejected = !super::map_page(
             TEST_VIRTUAL_ADDRESS_1,
             physical_2,
             PagePermissions::KernelReadWrite,
         );
+
         let original_preserved =
             super::translate_address(TEST_VIRTUAL_ADDRESS_1) == Some(physical_1);
+
         let duplicate_passed = duplicate_rejected && original_preserved;
 
         report("Duplicate mapping rejection", duplicate_passed);
         passed &= duplicate_passed;
 
         // Test 6: Translation must preserve the offset within a page.
+
         let offset_passed =
             super::translate_address(TEST_VIRTUAL_ADDRESS_1 + 8) == Some(physical_1 + 8);
 
         report("Page offset translation", offset_passed);
         passed &= offset_passed;
 
-        // Test 7: A 4 KiB mapping must not overwrite an existing 1 GiB block.
-        let block_rejected = !super::map_page(
+        // Test 7: Verify low-address mapping rejection and RAM identity preservation.
+
+        let low_address_rejected = !super::map_page(
             RAM_IDENTITY_ADDRESS,
             physical_1,
             PagePermissions::KernelReadWrite,
         );
-        let block_preserved =
-            super::translate_address(RAM_IDENTITY_ADDRESS) == Some(RAM_IDENTITY_ADDRESS);
-        let block_passed = block_rejected && block_preserved;
 
-        report("Existing block mapping protection", block_passed);
-        passed &= block_passed;
+        let identity_preserved =
+            super::translate_address(RAM_IDENTITY_ADDRESS) == Some(RAM_IDENTITY_ADDRESS);
+
+        let low_address_passed = low_address_rejected && identity_preserved;
+
+        report("Low-address mapping guard and RAM identity preservation", low_address_passed);
+        passed &= low_address_passed;
 
         // Test 8: Reject unaligned virtual addresses.
+
         let unaligned_virtual_rejected = !super::map_page(
             TEST_VIRTUAL_ADDRESS_1 + 1,
             physical_1,
             PagePermissions::KernelReadWrite,
         );
 
-        report(
-            "Unaligned virtual address rejection",
-            unaligned_virtual_rejected,
-        );
+        report("Unaligned virtual address rejection", unaligned_virtual_rejected);
         passed &= unaligned_virtual_rejected;
 
         // Test 9: Reject unaligned physical addresses.
+
         let unaligned_physical_rejected = !super::map_page(
             TEST_VIRTUAL_ADDRESS_1 + 0x2000,
             physical_1 + 1,
             PagePermissions::KernelReadWrite,
         );
 
-        report(
-            "Unaligned physical address rejection",
-            unaligned_physical_rejected,
-        );
+        report("Unaligned physical address rejection", unaligned_physical_rejected);
         passed &= unaligned_physical_rejected;
 
         // Test 10: Remove all mappings and verify their absence.
+
         let unmapped_1 = super::unmap_page(TEST_VIRTUAL_ADDRESS_1);
         let unmapped_2 = super::unmap_page(TEST_VIRTUAL_ADDRESS_2);
         let unmapped_3 = super::unmap_page(TEST_VIRTUAL_ADDRESS_3);
@@ -266,48 +265,56 @@ pub fn run() -> bool {
         passed &= removal_passed;
     } else {
         // Clean up any mappings installed before a partial setup failure.
+
         if mapped_1 {
             super::unmap_page(TEST_VIRTUAL_ADDRESS_1);
         }
+
         if mapped_2 {
             super::unmap_page(TEST_VIRTUAL_ADDRESS_2);
         }
+
         if mapped_3 {
             super::unmap_page(TEST_VIRTUAL_ADDRESS_3);
         }
     }
 
-    let reuse_virtual_1 = 0x8040_0000;
-    let reuse_virtual_2 = 0x8040_1000;
+    // Test 11: Reuse reclaimed intermediate tables.
 
-    let reuse_mapped_1 = super::map_page(
-        reuse_virtual_1,
-        physical_1,
-        PagePermissions::KernelReadWrite,
-    );
+    const REUSE_VIRTUAL_1: u64 = 0x1_0040_0000;
+    const REUSE_VIRTUAL_2: u64 = 0x1_0040_1000;
+
+    let reuse_mapped_1 =
+        super::map_page(REUSE_VIRTUAL_1, physical_1, PagePermissions::KernelReadWrite);
+
     let reuse_mapped_2 = reuse_mapped_1
-        && super::map_page(
-            reuse_virtual_2,
-            physical_2,
-            PagePermissions::KernelReadWrite,
-        );
+        && super::map_page(REUSE_VIRTUAL_2, physical_2, PagePermissions::KernelReadWrite);
 
-    let reuse_unmapped_1 = reuse_mapped_1 && super::unmap_page(reuse_virtual_1);
-    let reuse_unmapped_2 = reuse_mapped_2 && super::unmap_page(reuse_virtual_2);
+    let reuse_unmapped_1 = reuse_mapped_1 && super::unmap_page(REUSE_VIRTUAL_1);
+    let reuse_unmapped_2 = reuse_mapped_2 && super::unmap_page(REUSE_VIRTUAL_2);
 
-    let reuse_passed = reuse_mapped_1 && reuse_mapped_2 && reuse_unmapped_1 && reuse_unmapped_2;
+    let reuse_passed =
+        reuse_mapped_1 && reuse_mapped_2 && reuse_unmapped_1 && reuse_unmapped_2;
 
     report("Intermediate table reclamation and reuse", reuse_passed);
     passed &= reuse_passed;
 
+    // Test 12: Transactional buddy-backed table allocation.
+
     let transactional_passed = verify_transactional_allocation(physical_1);
     passed &= transactional_passed;
+
+    // Test 13: Hardware-enforced read-only permissions.
 
     let permissions_passed = verify_read_only_permissions(physical_1);
     passed &= permissions_passed;
 
+    // Test 14: Hardware-enforced execute-never permissions.
+
     let execute_never_passed = verify_execute_never(physical_1);
     passed &= execute_never_passed;
+
+    // Test 15: Kernel text protection.
 
     let text_protection_passed = verify_kernel_text_protection();
     passed &= text_protection_passed;
@@ -328,7 +335,7 @@ pub fn run() -> bool {
 }
 
 fn verify_read_only_permissions(physical_address: u64) -> bool {
-    const VIRTUAL_ADDRESS: u64 = 0x8400_0000;
+    const VIRTUAL_ADDRESS: u64 = 0x1_0400_0000;
     const ORIGINAL_VALUE: u64 = 0xA6B0_2026_CAFE_BABE;
     const ATTEMPTED_VALUE: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
@@ -343,6 +350,7 @@ fn verify_read_only_permissions(physical_address: u64) -> bool {
         physical_address,
         PagePermissions::KernelReadOnly,
     );
+
     report("Kernel read-only page mapping", mapped);
 
     if !mapped {
@@ -350,22 +358,20 @@ fn verify_read_only_permissions(physical_address: u64) -> bool {
     }
 
     let read_value = unsafe { core::ptr::read_volatile(VIRTUAL_ADDRESS as *const u64) };
-
     let read_passed = read_value == ORIGINAL_VALUE;
+
     report("Kernel read-only page read", read_passed);
 
     let fault_recovered = crate::arch::aarch64::exception::write_expect_permission_fault(
         VIRTUAL_ADDRESS,
         ATTEMPTED_VALUE,
     );
-    report(
-        "Hardware write-permission fault and recovery",
-        fault_recovered,
-    );
+
+    report("Hardware write-permission fault and recovery", fault_recovered);
 
     let physical_value = unsafe { core::ptr::read_volatile(physical_address as *const u64) };
-
     let write_blocked = physical_value == ORIGINAL_VALUE;
+
     report("Rejected write preserved physical contents", write_blocked);
 
     let unmapped = super::unmap_page(VIRTUAL_ADDRESS);
@@ -378,13 +384,14 @@ fn verify_read_only_permissions(physical_address: u64) -> bool {
 }
 
 fn verify_execute_never(physical_address: u64) -> bool {
-    const VIRTUAL_ADDRESS: u64 = 0x8500_0000;
+    const VIRTUAL_ADDRESS: u64 = 0x1_0500_0000;
     const ARM64_RET: u32 = 0xD65F03C0;
 
     crate::uart_puts("\n[MMU] Testing hardware-enforced execute-never permissions...\n");
 
     unsafe {
         core::ptr::write_volatile(physical_address as *mut u32, ARM64_RET);
+
         core::arch::asm!(
             "dsb ish",
             "ic iallu",
@@ -399,6 +406,7 @@ fn verify_execute_never(physical_address: u64) -> bool {
         physical_address,
         PagePermissions::KernelReadWrite,
     );
+
     report("Non-executable kernel page mapping", mapped);
 
     if !mapped {
@@ -412,10 +420,8 @@ fn verify_execute_never(physical_address: u64) -> bool {
 
     let fault_recovered =
         crate::arch::aarch64::exception::execute_expect_permission_fault(VIRTUAL_ADDRESS);
-    report(
-        "Hardware instruction-permission fault and recovery",
-        fault_recovered,
-    );
+
+    report("Hardware instruction-permission fault and recovery", fault_recovered);
 
     let unmapped = super::unmap_page(VIRTUAL_ADDRESS);
     report("Execute-never page unmapping", unmapped);
@@ -443,10 +449,8 @@ fn verify_kernel_text_protection() -> bool {
         text_address,
         0xDEAD_BEEF_DEAD_BEEF,
     );
-    report(
-        "Hardware kernel text write-protection fault",
-        fault_recovered,
-    );
+
+    report("Hardware kernel text write-protection fault", fault_recovered);
 
     fault_recovered
 }

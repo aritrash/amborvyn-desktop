@@ -10,8 +10,8 @@ use crate::graphics::framebuffer::Framebuffer;
 pub const BLACK: u32 = 0x00000000;
 pub const WHITE: u32 = 0x00FFFFFF;
 pub const GREEN: u32 = 0x0000FF00;
-pub const RED: u32 = 0x000000FF;
-pub const YELLOW: u32 = 0x0000FFFF;
+pub const RED: u32 = 0x00FF0000;
+pub const YELLOW: u32 = 0x00FFFF00;
 pub const GRAY: u32 = 0x00A0A0A0;
 
 const SCALE: usize = 2;
