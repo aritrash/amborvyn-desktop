@@ -1,8 +1,8 @@
 /*
  * Filename: pcie_host.rs
  * Purpose: Provides BCM2711 PCIe root-complex attachment, Linux-ordered
- *          bridge reset, SerDes initialization, inbound address-window
- *          configuration and PCIe link validation.
+ *          bridge reset, SerDes initialization, inbound and outbound
+ *          address-window configuration and PCIe link validation.
  */
 
 use super::mmio::{MmioError, MmioRegion};
@@ -20,6 +20,20 @@ pub mod registers {
     pub const RC_BAR1_CONFIG_LO: usize = 0x402C;
     pub const RC_BAR2_CONFIG_LO: usize = 0x4034;
     pub const RC_BAR3_CONFIG_LO: usize = 0x403C;
+
+    pub const PCIE_OUTBOUND_WIN0_LO: usize = 0x400C;
+    pub const PCIE_OUTBOUND_WIN0_HI: usize = 0x4010;
+
+    pub const PCIE_OUTBOUND_WIN0_BASE_LIMIT: usize = 0x4070;
+    pub const PCIE_OUTBOUND_WIN0_BASE_HI: usize = 0x4080;
+    pub const PCIE_OUTBOUND_WIN0_LIMIT_HI: usize = 0x4084;
+
+    pub const OUTBOUND_WINDOW_REGISTER_STRIDE: usize = 8;
+    pub const OUTBOUND_BASE_LIMIT_REGISTER_STRIDE: usize = 4;
+
+    pub const OUTBOUND_CPU_BASE_MASK: u32 = 0x0000_FFF0;
+    pub const OUTBOUND_CPU_LIMIT_MASK: u32 = 0xFFF0_0000;
+    pub const OUTBOUND_CPU_HIGH_MASK: u32 = 0x0000_00FF;
 
     pub const RGR1_PERST: u32 = 1 << 0;
     pub const RGR1_INIT: u32 = 1 << 1;
@@ -49,10 +63,13 @@ pub mod registers {
 
 const RESET_DELAY_US: u64 = 150;
 const SERDES_DELAY_US: u64 = 150;
-
 const MIN_SCB_SIZE: u64 = 1 << 15;
 const MAX_INBOUND_BAR_LOG2: u32 = 36;
 const MAX_SCB_SIZE_ENCODING: u32 = 31;
+
+const MAX_OUTBOUND_WINDOWS: usize = 3;
+const OUTBOUND_ADDRESS_GRANULARITY: u64 = 1 << 20;
+const MAX_OUTBOUND_CPU_MB: u64 = 0x000F_FFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcieHostError {
@@ -67,6 +84,12 @@ pub enum PcieHostError {
     UnsupportedInboundWindowSize,
     PcieOffsetInRestrictedRange,
     EndpointNotInReset,
+    InvalidOutboundTopology,
+    TooManyOutboundWindows,
+    OutboundWindowMisaligned,
+    UnsupportedOutboundWindow,
+    OutboundWindowOverlap,
+    OutboundWindowReadbackFailed,
 }
 
 impl From<MmioError> for PcieHostError {
@@ -117,6 +140,55 @@ pub struct InboundWindowInfo {
     pub scb_total_size: u64,
     pub scb_count: usize,
     pub scb_sizes_inferred: bool,
+}
+
+/// One validated BCM2711 outbound translation window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundWindowInfo {
+    pub window_index: usize,
+    pub pci_base: u64,
+    pub cpu_base: u64,
+    pub cpu_limit: u64,
+    pub size: u64,
+}
+
+/// Fixed-capacity collection of validated outbound windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundWindowSet {
+    windows: [OutboundWindowInfo; MAX_OUTBOUND_WINDOWS],
+    count: usize,
+}
+
+impl OutboundWindowSet {
+    const EMPTY_WINDOW: OutboundWindowInfo = OutboundWindowInfo {
+        window_index: 0,
+        pci_base: 0,
+        cpu_base: 0,
+        cpu_limit: 0,
+        size: 0,
+    };
+
+    const fn empty() -> Self {
+        Self {
+            windows: [Self::EMPTY_WINDOW; MAX_OUTBOUND_WINDOWS],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn windows(&self) -> &[OutboundWindowInfo] {
+        &self.windows[..self.count]
+    }
+
+    #[inline]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 pub struct PcieHost {
@@ -201,8 +273,8 @@ impl PcieHost {
 
     /*
      * Configures BCM2711 PCIe miscellaneous control fields.
-     * Values follow the BCM2711 branch of Linux brcm_pcie_setup().
      *
+     * Values follow the BCM2711 branch of Linux brcm_pcie_setup().
      * SCB size fields are configured separately after calculating
      * the actual inbound memory-controller layout.
      */
@@ -311,10 +383,8 @@ impl PcieHost {
      * Encodes an inbound BAR size using the BCM2711 hardware format.
      *
      * Supported encoding:
-     * 4 KiB through 32 KiB: special encoding range.
+     * 32 KiB: special encoding.
      * 64 KiB through 64 GiB: log2(size) - 15.
-     *
-     * The current BCM2711 SCB implementation requires at least 32 KiB.
      */
     fn encode_inbound_bar_size(size: u64) -> Result<u32, PcieHostError> {
         if size < MIN_SCB_SIZE || !size.is_power_of_two() {
@@ -470,7 +540,6 @@ impl PcieHost {
          */
         self.write_register(registers::RC_BAR1_CONFIG_LO, 0)?;
         self.write_register(registers::RC_BAR1_CONFIG_LO + 4, 0)?;
-
         self.write_register(registers::RC_BAR3_CONFIG_LO, 0)?;
         self.write_register(registers::RC_BAR3_CONFIG_LO + 4, 0)?;
 
@@ -485,16 +554,14 @@ impl PcieHost {
         ];
 
         let scb_shifts = [27u32, 22u32, 0u32];
-
         let mut scb_value = 0u32;
 
         for (index, size) in topology.scb_sizes().iter().enumerate() {
-            let encoding = Self::encode_scb_size(*size)?;
-
             if index >= scb_masks.len() {
                 return Err(PcieHostError::InvalidScbSize);
             }
 
+            let encoding = Self::encode_scb_size(*size)?;
             scb_value |= (encoding << scb_shifts[index]) & scb_masks[index];
         }
 
@@ -531,6 +598,261 @@ impl PcieHost {
         )?;
 
         Ok(info)
+    }
+
+    /*
+     * Calculates and validates the outbound translation windows.
+     *
+     * BCM2711 outbound CPU apertures are described in 1 MiB units.
+     * The CPU base and inclusive limit are encoded using:
+     *
+     *   low 12 MB-address bits: BASE_LIMIT register
+     *   upper 8 MB-address bits: BASE_HI / LIMIT_HI registers
+     *
+     * PCIe destination addresses are programmed as full 64-bit
+     * addresses and do not have the same 1 MiB alignment restriction.
+     *
+     * This method performs no MMIO.
+     */
+    pub fn calculate_outbound_windows(
+        topology: &PcieDmaTopology,
+    ) -> Result<OutboundWindowSet, PcieHostError> {
+        let ranges = topology.outbound_ranges();
+
+        if ranges.is_empty() {
+            return Err(PcieHostError::InvalidOutboundTopology);
+        }
+
+        if ranges.len() > MAX_OUTBOUND_WINDOWS {
+            return Err(PcieHostError::TooManyOutboundWindows);
+        }
+
+        let mut result = OutboundWindowSet::empty();
+
+        for (index, range) in ranges.iter().enumerate() {
+            if !range.is_valid() {
+                return Err(PcieHostError::InvalidOutboundTopology);
+            }
+
+            if range.cpu_base % OUTBOUND_ADDRESS_GRANULARITY != 0
+                || range.size % OUTBOUND_ADDRESS_GRANULARITY != 0
+            {
+                return Err(PcieHostError::OutboundWindowMisaligned);
+            }
+
+            let cpu_end_exclusive = range.cpu_base
+                .checked_add(range.size)
+                .ok_or(PcieHostError::UnsupportedOutboundWindow)?;
+
+            let pci_end_exclusive = range.pci_base
+                .checked_add(range.size)
+                .ok_or(PcieHostError::UnsupportedOutboundWindow)?;
+
+            if cpu_end_exclusive == 0 || pci_end_exclusive == 0 {
+                return Err(PcieHostError::UnsupportedOutboundWindow);
+            }
+
+            let cpu_limit = cpu_end_exclusive - 1;
+            let cpu_base_mb = range.cpu_base / OUTBOUND_ADDRESS_GRANULARITY;
+            let cpu_limit_mb = cpu_limit / OUTBOUND_ADDRESS_GRANULARITY;
+
+            if cpu_base_mb > MAX_OUTBOUND_CPU_MB
+                || cpu_limit_mb > MAX_OUTBOUND_CPU_MB
+            {
+                return Err(PcieHostError::UnsupportedOutboundWindow);
+            }
+
+            /*
+             * Reject overlapping CPU apertures or PCIe destination
+             * apertures. Overlap would make translation ambiguous.
+             */
+            for existing in result.windows() {
+                let existing_cpu_end = existing.cpu_base
+                    .checked_add(existing.size)
+                    .ok_or(PcieHostError::InvalidOutboundTopology)?;
+
+                let existing_pci_end = existing.pci_base
+                    .checked_add(existing.size)
+                    .ok_or(PcieHostError::InvalidOutboundTopology)?;
+
+                let cpu_overlap =
+                    range.cpu_base < existing_cpu_end
+                    && existing.cpu_base < cpu_end_exclusive;
+
+                let pci_overlap =
+                    range.pci_base < existing_pci_end
+                    && existing.pci_base < pci_end_exclusive;
+
+                if cpu_overlap || pci_overlap {
+                    return Err(PcieHostError::OutboundWindowOverlap);
+                }
+            }
+
+            result.windows[index] = OutboundWindowInfo {
+                window_index: index,
+                pci_base: range.pci_base,
+                cpu_base: range.cpu_base,
+                cpu_limit,
+                size: range.size,
+            };
+
+            result.count += 1;
+        }
+
+        Ok(result)
+    }
+
+    /*
+     * Programs one validated outbound translation window.
+     *
+     * PCIe destination:
+     *   0x400C + 8 * window: PCIe base low
+     *   0x4010 + 8 * window: PCIe base high
+     *
+     * CPU aperture:
+     *   0x4070 + 4 * window: CPU base/limit low fields
+     *   0x4080 + 8 * window: CPU base high field
+     *   0x4084 + 8 * window: CPU limit high field
+     *
+     * Unrelated CPU aperture register bits are preserved.
+     */
+    fn program_outbound_window(
+        &self,
+        info: &OutboundWindowInfo,
+    ) -> Result<(), PcieHostError> {
+        let index = info.window_index;
+
+        let pci_low_register =
+            registers::PCIE_OUTBOUND_WIN0_LO
+            + index * registers::OUTBOUND_WINDOW_REGISTER_STRIDE;
+
+        let pci_high_register =
+            registers::PCIE_OUTBOUND_WIN0_HI
+            + index * registers::OUTBOUND_WINDOW_REGISTER_STRIDE;
+
+        let base_limit_register =
+            registers::PCIE_OUTBOUND_WIN0_BASE_LIMIT
+            + index * registers::OUTBOUND_BASE_LIMIT_REGISTER_STRIDE;
+
+        let base_high_register =
+            registers::PCIE_OUTBOUND_WIN0_BASE_HI
+            + index * registers::OUTBOUND_WINDOW_REGISTER_STRIDE;
+
+        let limit_high_register =
+            registers::PCIE_OUTBOUND_WIN0_LIMIT_HI
+            + index * registers::OUTBOUND_WINDOW_REGISTER_STRIDE;
+
+        let cpu_base_mb = info.cpu_base / OUTBOUND_ADDRESS_GRANULARITY;
+        let cpu_limit_mb = info.cpu_limit / OUTBOUND_ADDRESS_GRANULARITY;
+
+        let base_limit_value =
+            (((cpu_base_mb as u32) & 0xFFF) << 4)
+            | (((cpu_limit_mb as u32) & 0xFFF) << 20);
+
+        let base_high_value = ((cpu_base_mb >> 12) as u32)
+            & registers::OUTBOUND_CPU_HIGH_MASK;
+
+        let limit_high_value = ((cpu_limit_mb >> 12) as u32)
+            & registers::OUTBOUND_CPU_HIGH_MASK;
+
+        /*
+         * Program PCIe destination address.
+         * These registers contain the complete 64-bit PCIe address.
+         */
+        self.write_register(pci_low_register, info.pci_base as u32)?;
+        self.write_register(pci_high_register, (info.pci_base >> 32) as u32)?;
+
+        /*
+         * Program CPU base and inclusive limit, preserving unrelated
+         * fields in the shared register.
+         */
+        let old_base_limit = self.registers.read32(base_limit_register)?;
+
+        let new_base_limit =
+            (old_base_limit
+                & !(registers::OUTBOUND_CPU_BASE_MASK
+                    | registers::OUTBOUND_CPU_LIMIT_MASK))
+            | base_limit_value;
+
+        self.write_register(base_limit_register, new_base_limit)?;
+
+        /*
+         * The high CPU address fields occupy the low eight bits.
+         * Preserve all remaining bits.
+         */
+        let old_base_high = self.registers.read32(base_high_register)?;
+
+        let new_base_high =
+            (old_base_high & !registers::OUTBOUND_CPU_HIGH_MASK)
+            | base_high_value;
+
+        self.write_register(base_high_register, new_base_high)?;
+
+        let old_limit_high = self.registers.read32(limit_high_register)?;
+
+        let new_limit_high =
+            (old_limit_high & !registers::OUTBOUND_CPU_HIGH_MASK)
+            | limit_high_value;
+
+        self.write_register(limit_high_register, new_limit_high)?;
+
+        /*
+         * Read back every programmed register.
+         * This catches address truncation and unexpected register state.
+         */
+        let read_pci_low = self.registers.read32(pci_low_register)?;
+        let read_pci_high = self.registers.read32(pci_high_register)?;
+        let read_base_limit = self.registers.read32(base_limit_register)?;
+        let read_base_high = self.registers.read32(base_high_register)?;
+        let read_limit_high = self.registers.read32(limit_high_register)?;
+
+        if read_pci_low != info.pci_base as u32
+            || read_pci_high != (info.pci_base >> 32) as u32
+            || (read_base_limit
+                & (registers::OUTBOUND_CPU_BASE_MASK
+                    | registers::OUTBOUND_CPU_LIMIT_MASK))
+                != base_limit_value
+            || (read_base_high & registers::OUTBOUND_CPU_HIGH_MASK)
+                != base_high_value
+            || (read_limit_high & registers::OUTBOUND_CPU_HIGH_MASK)
+                != limit_high_value
+        {
+            return Err(PcieHostError::OutboundWindowReadbackFailed);
+        }
+
+        Ok(())
+    }
+
+    /*
+     * Configures all outbound windows described by the validated FDT
+     * PCIe ranges.
+     *
+     * All topology and address validation completes before the first
+     * hardware register is modified.
+     *
+     * The endpoint must remain in PERST during configuration.
+     * This method does not release PERST or initiate link training.
+     */
+    pub fn configure_outbound_windows(
+        &self,
+        topology: &PcieDmaTopology,
+    ) -> Result<OutboundWindowSet, PcieHostError> {
+        let reset = self.reset_state()?;
+
+        if !reset.perst_asserted {
+            return Err(PcieHostError::EndpointNotInReset);
+        }
+
+        let windows = Self::calculate_outbound_windows(topology)?;
+
+        /*
+         * All windows have been validated. Only now begin MMIO writes.
+         */
+        for info in windows.windows() {
+            self.program_outbound_window(info)?;
+        }
+
+        Ok(windows)
     }
 
     /*

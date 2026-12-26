@@ -50,6 +50,12 @@ fn describe_host_error(error: PcieHostError) -> &'static str {
         PcieHostError::PcieOffsetInRestrictedRange => "PCIe inbound offset falls in the restricted 2-4 GiB range",
         PcieHostError::EndpointNotInReset => "PCIe endpoint must remain in reset during inbound configuration",
         PcieHostError::Mmio(_) => "PCIe host register MMIO access failed",
+        PcieHostError::InvalidOutboundTopology => "PCIe outbound topology is invalid",
+        PcieHostError::TooManyOutboundWindows => "PCIe outbound window count exceeds hardware capacity",
+        PcieHostError::OutboundWindowMisaligned => "PCIe outbound window is not 1 MiB aligned",
+        PcieHostError::UnsupportedOutboundWindow => "PCIe outbound window address or size is unsupported",
+        PcieHostError::OutboundWindowOverlap => "PCIe outbound windows overlap",
+        PcieHostError::OutboundWindowReadbackFailed => "PCIe outbound window register verification failed",
     }
 }
 
