@@ -1,8 +1,7 @@
 /*
  * Filename: test_pcie.rs
- * Purpose: Runs BCM2711 PCIe host, DMA topology and VL805 endpoint
- *          discovery tests, preserving controller diagnostics in the
- *          persistent startup summary.
+ * Purpose: Runs BCM2711 PCIe host initialization, DMA topology validation,
+ *          inbound/outbound window configuration and VL805 endpoint discovery.
  */
 
 use core::fmt::Write;
@@ -16,7 +15,7 @@ use crate::platform::bcm2711::pcie_host::{PcieHost, PcieHostError};
 
 use super::TestResults;
 
-const PCIE_LINK_MAX_POLLS: usize = 1_000_000;
+const PCIE_LINK_TIMEOUT_US: u64 = 2_000_000;
 
 const PCIE_STATUS_OFFSET: usize = 0x4068;
 const PCIE_REVISION_OFFSET: usize = 0x406C;
@@ -59,14 +58,18 @@ fn describe_host_error(error: PcieHostError) -> &'static str {
     }
 }
 
-pub fn run(
-    logger: &mut Logger<'_, '_>,
-    results: &mut TestResults,
-    topology: Option<&PcieDmaTopology>,
-) -> bool {
+fn record_host_failure(logger: &mut Logger<'_, '_>, results: &mut TestResults, stage: &'static str, error: PcieHostError, test_name: &'static str) -> bool {
+    results.pcie_stage = stage;
+    results.pcie_diagnostic = describe_host_error(error);
+    logger.set_colors(WHITE, BLACK);
+    let _ = writeln!(logger, "[INFO] PCIe failure at {}: {:?}", stage, error);
+    results.fail(logger, test_name);
+    false
+}
+
+pub fn run(logger: &mut Logger<'_, '_>, results: &mut TestResults, topology: Option<&PcieDmaTopology>) -> bool {
     results.pcie_stage = "Starting PCIe tests";
     results.pcie_diagnostic = "PCIe initialization in progress";
-
     results.pcie_raw_id = 0;
     results.pcie_raw_id_valid = false;
     results.pcie_host_status = 0;
@@ -83,7 +86,7 @@ pub fn run(
     results.pcie_root_raw_id_valid = false;
 
     logger.set_colors(YELLOW, BLACK);
-    let _ = writeln!(logger, "\n[PCIe] Beginning BCM2711 PCIe subsystem tests");
+    let _ = writeln!(logger, "\n[PCIe] Beginning BCM2711 PCIe subsystem initialization");
 
     results.pcie_stage = "FDT topology";
 
@@ -108,26 +111,17 @@ pub fn run(
     logger.set_colors(WHITE, BLACK);
     let _ = writeln!(logger, "[INFO] PCIe register base: {:#018x}", topology.register_base);
     let _ = writeln!(logger, "[INFO] DMA ranges: {}", topology.dma_range_count());
+    let _ = writeln!(logger, "[INFO] Outbound ranges: {}", topology.outbound_range_count());
 
     let mut dma_valid = true;
 
     for (index, range) in topology.dma_ranges().iter().enumerate() {
         let translated = topology.cpu_to_pci(range.cpu_base);
         let round_trip = topology.pci_to_cpu(range.pci_base);
-
-        let valid = range.is_valid()
-            && translated == Some(range.pci_base)
-            && round_trip == Some(range.cpu_base);
+        let valid = range.is_valid() && translated == Some(range.pci_base) && round_trip == Some(range.cpu_base);
 
         logger.set_colors(WHITE, BLACK);
-        let _ = writeln!(
-            logger,
-            "[INFO] DMA {}: PCI {:#018x} <-> CPU {:#018x} | {} MiB",
-            index,
-            range.pci_base,
-            range.cpu_base,
-            range.size / (1024 * 1024)
-        );
+        let _ = writeln!(logger, "[INFO] DMA {}: PCI {:#018x} <-> CPU {:#018x} | {} MiB", index, range.pci_base, range.cpu_base, range.size / (1024 * 1024));
 
         if !valid {
             dma_valid = false;
@@ -157,46 +151,102 @@ pub fn run(
     };
 
     /*
-     * Capture the controller's current state before link inspection.
-     * These are read-only observations. Do not reset or reconfigure
-     * the controller from this diagnostic path.
+     * Initialize the bridge and SerDes.
+     * This sequence must leave PERST asserted while the controller windows
+     * and address translation configuration are programmed.
      */
-    results.pcie_stage = "PCIe controller register snapshot";
+    results.pcie_stage = "Bridge reset and SerDes initialization";
+    results.pcie_diagnostic = "Initializing bridge reset and SerDes";
 
-    capture_register(
-        &host,
-        PCIE_STATUS_OFFSET,
-        &mut results.pcie_host_status,
-        &mut results.pcie_host_status_valid,
-    );
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Initializing bridge reset and SerDes");
 
-    capture_register(
-        &host,
-        PCIE_REVISION_OFFSET,
-        &mut results.pcie_revision,
-        &mut results.pcie_revision_valid,
-    );
+    if let Err(error) = host.initialize_bridge_reset_and_serdes() {
+        return record_host_failure(logger, results, "Bridge reset and SerDes initialization", error, "PCIe bridge reset and SerDes initialization");
+    }
 
-    capture_register(
-        &host,
-        PCIE_MISC_CONTROL_OFFSET,
-        &mut results.pcie_misc_control,
-        &mut results.pcie_misc_control_valid,
-    );
+    capture_register(&host, PCIE_RESET_CONTROL_OFFSET, &mut results.pcie_reset_control, &mut results.pcie_reset_control_valid);
+    capture_register(&host, PCIE_HARD_DEBUG_OFFSET, &mut results.pcie_hard_debug, &mut results.pcie_hard_debug_valid);
 
-    capture_register(
-        &host,
-        PCIE_HARD_DEBUG_OFFSET,
-        &mut results.pcie_hard_debug,
-        &mut results.pcie_hard_debug_valid,
-    );
+    if !results.pcie_reset_control_valid || results.pcie_reset_control & 0x1 == 0 {
+        results.pcie_diagnostic = "Endpoint PERST was not asserted after bridge initialization";
+        results.pcie_stage = "Bridge reset verification";
+        results.fail(logger, "PCIe endpoint reset verification");
+        return false;
+    }
 
-    capture_register(
-        &host,
-        PCIE_RESET_CONTROL_OFFSET,
-        &mut results.pcie_reset_control,
-        &mut results.pcie_reset_control_valid,
-    );
+    results.pcie_stage = "Miscellaneous control configuration";
+
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Configuring miscellaneous control");
+
+    match host.configure_misc_control() {
+        Ok(value) => {
+            results.pcie_misc_control = value;
+            results.pcie_misc_control_valid = true;
+        }
+        Err(error) => {
+            return record_host_failure(logger, results, "Miscellaneous control configuration", error, "PCIe miscellaneous control configuration");
+        }
+    }
+
+    /*
+     * Configure inbound BAR windows and SCB address translation while
+     * endpoint reset remains asserted.
+     */
+    results.pcie_stage = "Inbound window configuration";
+
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Configuring inbound BAR windows and SCB mapping");
+
+    match host.configure_inbound_windows(topology) {
+        Ok(info) => {
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] Inbound PCIe offset: {:#018x}", info.pci_offset);
+            let _ = writeln!(logger, "[INFO] Inbound CPU base: {:#018x}", info.cpu_base);
+            let _ = writeln!(logger, "[INFO] Inbound window size: {} MiB", info.size / (1024 * 1024));
+            let _ = writeln!(logger, "[INFO] SCB total size: {} MiB", info.scb_total_size / (1024 * 1024));
+            let _ = writeln!(logger, "[INFO] SCB count: {}", info.scb_count);
+            let _ = writeln!(logger, "[INFO] SCB sizes inferred: {}", info.scb_sizes_inferred);
+        }
+        Err(error) => {
+            return record_host_failure(logger, results, "Inbound window configuration", error, "PCIe inbound window configuration");
+        }
+    }
+
+    /*
+     * Configure outbound CPU-to-PCIe apertures. The host implementation
+     * validates alignment, overlap and register readback.
+     */
+    results.pcie_stage = "Outbound window configuration";
+
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Configuring outbound PCIe windows");
+
+    match host.configure_outbound_windows(topology) {
+        Ok(windows) => {
+            logger.set_colors(WHITE, BLACK);
+            let _ = writeln!(logger, "[INFO] Configured outbound windows: {}", windows.count());
+
+            for window in windows.windows() {
+                let _ = writeln!(logger, "[INFO] Outbound {}: PCI {:#018x} | CPU {:#018x}-{:#018x} | {} MiB", window.window_index, window.pci_base, window.cpu_base, window.cpu_limit, window.size / (1024 * 1024));
+            }
+        }
+        Err(error) => {
+            return record_host_failure(logger, results, "Outbound window configuration", error, "PCIe outbound window configuration");
+        }
+    }
+
+    /*
+     * Capture the configured controller state before releasing PERST.
+     */
+    results.pcie_stage = "Configured controller register snapshot";
+
+    capture_register(&host, PCIE_STATUS_OFFSET, &mut results.pcie_host_status, &mut results.pcie_host_status_valid);
+    capture_register(&host, PCIE_REVISION_OFFSET, &mut results.pcie_revision, &mut results.pcie_revision_valid);
+    capture_register(&host, PCIE_MISC_CONTROL_OFFSET, &mut results.pcie_misc_control, &mut results.pcie_misc_control_valid);
+    capture_register(&host, PCIE_HARD_DEBUG_OFFSET, &mut results.pcie_hard_debug, &mut results.pcie_hard_debug_valid);
+    capture_register(&host, PCIE_RESET_CONTROL_OFFSET, &mut results.pcie_reset_control, &mut results.pcie_reset_control_valid);
 
     logger.set_colors(WHITE, BLACK);
 
@@ -230,30 +280,38 @@ pub fn run(
         let _ = writeln!(logger, "[INFO] PCIe reset control read failed");
     }
 
-    let snapshot_complete = results.pcie_host_status_valid
-        && results.pcie_revision_valid
-        && results.pcie_misc_control_valid
-        && results.pcie_hard_debug_valid
-        && results.pcie_reset_control_valid;
+    results.pcie_stage = "Endpoint reset release";
 
-    if !snapshot_complete {
-        results.pcie_diagnostic = "One or more PCIe controller snapshot registers could not be read";
-    } else {
-        results.pcie_diagnostic = "Controller snapshot captured; checking root-complex and link state";
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Releasing endpoint PERST");
+
+    if let Err(error) = host.release_endpoint_reset() {
+        return record_host_failure(logger, results, "Endpoint reset release", error, "PCIe endpoint reset release");
     }
 
-    results.pcie_stage = "PCIe link inspection";
+    capture_register(&host, PCIE_RESET_CONTROL_OFFSET, &mut results.pcie_reset_control, &mut results.pcie_reset_control_valid);
 
-    let host_info = match host.wait_and_inspect(PCIE_LINK_MAX_POLLS) {
+    if !results.pcie_reset_control_valid || results.pcie_reset_control & 0x1 != 0 {
+        results.pcie_diagnostic = "Endpoint PERST remained asserted after reset release";
+        results.pcie_stage = "Endpoint reset release verification";
+        results.fail(logger, "PCIe endpoint reset release verification");
+        return false;
+    }
+
+    /*
+     * Link training is now allowed to proceed. Use a time-based bounded
+     * wait rather than a CPU-speed-dependent polling iteration count.
+     */
+    results.pcie_stage = "PCIe link training";
+    results.pcie_diagnostic = "Waiting for PCIe PHY and data link";
+
+    logger.set_colors(YELLOW, BLACK);
+    let _ = writeln!(logger, "[PCIe] Waiting for link training");
+
+    let host_info = match host.wait_and_inspect_timeout(PCIE_LINK_TIMEOUT_US) {
         Ok(info) => info,
         Err(error) => {
-            results.pcie_diagnostic = describe_host_error(error);
-
-            logger.set_colors(WHITE, BLACK);
-            let _ = writeln!(logger, "[INFO] PCIe host inspection error: {:?}", error);
-
-            results.fail(logger, "BCM2711 PCIe root-complex and link state");
-            return false;
+            return record_host_failure(logger, results, "PCIe link training", error, "BCM2711 PCIe root-complex and link state");
         }
     };
 
@@ -269,13 +327,14 @@ pub fn run(
     let _ = writeln!(logger, "[INFO] PHY link: {}", host_info.link.phy_link_up);
     let _ = writeln!(logger, "[INFO] Data link active: {}", host_info.link.data_link_active);
 
-    if host_info.link.is_up() {
-        results.pass(logger, "BCM2711 PCIe root-complex and link state");
-    } else {
+    if !host_info.link.is_up() {
         results.pcie_diagnostic = "PCIe link is not fully active";
+        results.pcie_stage = "PCIe link validation";
         results.fail(logger, "BCM2711 PCIe root-complex and link state");
         return false;
     }
+
+    results.pass(logger, "BCM2711 PCIe root-complex and link state");
 
     results.pcie_stage = "PCI configuration initialization";
 
@@ -299,6 +358,8 @@ pub fn run(
         }
         Err(_) => {
             results.pcie_diagnostic = "Root complex PCI configuration read failed";
+            results.fail(logger, "PCIe root complex configuration read");
+            return false;
         }
     }
 
@@ -343,13 +404,7 @@ pub fn run(
     let _ = writeln!(logger, "[INFO] PCI BDF: {}:{}:{}", device.bdf.bus, device.bdf.device, device.bdf.function);
     let _ = writeln!(logger, "[INFO] Vendor ID: {:#06x}", device.vendor_id);
     let _ = writeln!(logger, "[INFO] Device ID: {:#06x}", device.device_id);
-    let _ = writeln!(
-        logger,
-        "[INFO] Class: {:#04x}:{:#04x}:{:#04x}",
-        device.class_revision.class_code,
-        device.class_revision.subclass,
-        device.class_revision.programming_interface
-    );
+    let _ = writeln!(logger, "[INFO] Class: {:#04x}:{:#04x}:{:#04x}", device.class_revision.class_code, device.class_revision.subclass, device.class_revision.programming_interface);
     let _ = writeln!(logger, "[INFO] PCI command: {:#06x}", device.command);
     let _ = writeln!(logger, "[INFO] Header type: {:#04x}", device.header_type);
     let _ = writeln!(logger, "[INFO] BAR0 type: {:?}", device.bar0.bar_type);
@@ -366,7 +421,6 @@ pub fn run(
     }
 
     results.pass(logger, "VL805 BAR0 configuration inspection");
-
     results.pcie_stage = "Discovery complete";
     results.pcie_diagnostic = "VL805 identified; BAR0 configuration valid";
 

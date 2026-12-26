@@ -216,8 +216,47 @@ fn print_summary(
         } else {
             let _ = writeln!(console, "PCIe DMA           [UNAVAILABLE]");
         }
+
+        let _ = writeln!(console, "PCIe DMA Ranges    {}", topology.dma_range_count());
+
+        let _ = writeln!(console, "PCIe Outbound Map  {}", topology.outbound_range_count());
+
+        for (index, range) in topology.outbound_ranges().iter().enumerate() {
+            let _ = writeln!(
+                console,
+                "  OUTBOUND {}       PCI {:#018x} -> CPU {:#018x} | {} MiB",
+                index,
+                range.pci_base,
+                range.cpu_base,
+                range.size / (1024 * 1024)
+            );
+        }
+
+        let _ = writeln!(
+            console,
+            "PCIe SCB Total     {} MiB",
+            topology.total_scb_size().map(|size| size / (1024 * 1024)).unwrap_or(0)
+        );
+
+        let _ = writeln!(
+            console,
+            "PCIe SCB Regions   {}{}",
+            topology.scb_size_count(),
+            if topology.scb_sizes_inferred() { " (INFERRED)" } else { "" }
+        );
+
+        for (index, size) in topology.scb_sizes().iter().enumerate() {
+            let _ = writeln!(
+                console,
+                "  SCB {}             {} MiB",
+                index,
+                size / (1024 * 1024)
+            );
+        }
     } else {
         let _ = writeln!(console, "PCIe DMA           [UNAVAILABLE]");
+        let _ = writeln!(console, "PCIe Outbound Map  [UNAVAILABLE]");
+        let _ = writeln!(console, "PCIe SCB           [UNAVAILABLE]");
     }
 
     let _ = writeln!(console, "----------------------------------------");

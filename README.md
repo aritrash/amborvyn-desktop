@@ -2,6 +2,8 @@
 
 **A bare-metal AArch64 operating system for the Raspberry Pi 4 Model B.**
 
+**Development is currently parked to focus on the x86-64 implementation for the ease of demonstration purposes of the developer**
+
 Amborvyn is an experimental operating-system project focused on low-level systems engineering, hardware initialization, memory management, peripheral communication and eventually a desktop environment.
 
 The project is being developed from the ground up, with an emphasis on explicit hardware control, modular architecture, deterministic initialization and observable diagnostics.
